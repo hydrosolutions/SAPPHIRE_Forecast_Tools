@@ -32,7 +32,8 @@ sys.path.insert(0, script_dir)
 
 import setup_library as sl
 from config_forecast import ForecastConfig
-from lt_utils import nearest_scheduled_issue_date
+from lt_schedule_rules import ISSUE_DAY_TOLERANCE, within_issue_window
+from lt_utils import model_scheduled_issue_date
 
 # Log to stderr only
 logger = logging.getLogger("lt_schedule_query")
@@ -47,21 +48,10 @@ HORIZON_TYPE_TO_SKILL = {
     "season": "SEASONAL",
 }
 
-# Temoporarily relaxed to 10 days to allow more modes to be active for testing and calibration.
-# Must be changed back to 5 days for operational use to avoid running modes too far from their issue day.
-ISSUE_DAY_TOLERANCE = 10
-
 # Modes used only for calibration / retraining, not operational scheduling.
 # Keep them in ieasyhydroforecast_ml_long_term_supported_modes so the
 # maintenance pipeline can reference them, but skip in query_schedule().
 NON_OPERATIONAL_MODES = {"monthly"}
-
-
-def day_distance(today_dom: int, issue_day: int) -> int:
-    """Compute distance between day-of-month values with wrap-around."""
-    diff = abs(today_dom - issue_day)
-    wrap = 30 - diff  # approximate month wrap
-    return min(diff, wrap)
 
 
 def query_schedule(today: pd.Timestamp) -> dict:
@@ -77,9 +67,6 @@ def query_schedule(today: pd.Timestamp) -> dict:
 
     config = ForecastConfig()
     supported_modes = config.LT_supported_modes
-
-    today_dom = today.day
-    today_month = today.month
 
     active_modes = []
     skipped_modes = {}
@@ -97,31 +84,15 @@ def query_schedule(today: pd.Timestamp) -> dict:
             skipped_modes[mode] = f"config load error: {e}"
             continue
 
-        issue_day = config.get_operational_issue_day()
-        dist = day_distance(today_dom, issue_day)
-
-        if dist > ISSUE_DAY_TOLERANCE:
-            skipped_modes[mode] = f"{dist} days from issue day {issue_day}"
-            continue
-
-        # Day check passed — now check per-model forecast_months
-        # A mode is active if at least one model is scheduled this month
-        models = config.get_models_to_run()
-        any_model_scheduled = False
-        for model_name in models:
-            forecast_months = config.get_forecast_months(model_name=model_name)
-            if not forecast_months or forecast_months == list(range(1, 13)):
-                # No restriction or all months — scheduled
-                any_model_scheduled = True
+        for model_name in config.get_models_to_run():
+            try:
+                issue_date = model_scheduled_issue_date(config, model_name, today)
+            except ValueError as exc:
+                raise ValueError(f"Invalid schedule for {mode}/{model_name}: {exc}") from exc
+            if within_issue_window((today - issue_date).days):
                 break
-            # Use nearest_scheduled_issue_date to check if this month qualifies
-            nearest = nearest_scheduled_issue_date(today, issue_day, forecast_months)
-            if abs((today - nearest).days) <= ISSUE_DAY_TOLERANCE:
-                any_model_scheduled = True
-                break
-
-        if not any_model_scheduled:
-            skipped_modes[mode] = f"no models scheduled in month {today_month}"
+        else:
+            skipped_modes[mode] = f"no models within {ISSUE_DAY_TOLERANCE} days of their issue date"
             continue
 
         active_modes.append(mode)

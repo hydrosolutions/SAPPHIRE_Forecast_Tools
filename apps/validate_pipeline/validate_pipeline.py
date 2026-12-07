@@ -566,6 +566,34 @@ def simulation_expectations(specifications: list[str]) -> list[tuple[date, str, 
     return sorted(expectations)
 
 
+def operational_expectations(
+    paths: list[Path], forecast_date: date
+) -> dict[tuple[date, str, int], set[str]]:
+    """Read the model dates frozen by the operational forecast runner."""
+    expectations = {}
+    modes = set()
+    for path in paths:
+        manifest = json.loads(path.read_text())
+        if manifest["forecast_date"] != forecast_date.isoformat():
+            raise ValueError(f"Unexpected reference date in {path.name}")
+        mode = manifest["mode"]
+        horizon, lead = manifest["horizon_type"], manifest["horizon_value"]
+        if not isinstance(mode, str) or not mode or mode in modes:
+            raise ValueError(f"Missing or duplicate mode in {path.name}")
+        if horizon not in ("month", "quarter", "season") or type(lead) is not int or lead < 0:
+            raise ValueError(f"Invalid horizon or lead in {path.name}")
+        modes.add(mode)
+        model_dates = manifest["model_issue_dates"]
+        if not isinstance(model_dates, dict) or not model_dates:
+            raise ValueError(f"No model outputs planned in {path.name}")
+        for model, issue_text in model_dates.items():
+            issue = date.fromisoformat(issue_text)
+            if not model or issue > forecast_date:
+                raise ValueError(f"Invalid model or issue date in {path.name}")
+            expectations.setdefault((issue, horizon, lead), set()).add(model)
+    return expectations
+
+
 def _legacy_long_term_em_mask(frame: pd.DataFrame) -> pd.Series:
     """Recognize only retired long-term EM, leaving unknown model types strict."""
     models = frame.get("model_type", pd.Series("", index=frame.index))
@@ -589,8 +617,8 @@ def _require_active_long_term_forecasts(results: list[CheckResult]) -> None:
             result.detail = "no active forecast records (only retired long-term EM)"
 
 
-def run_tier1_simulation(post_client, expectations) -> list[CheckResult]:
-    """Check only the exact long-term keys requested by the simulation."""
+def run_tier1_simulation(post_client, expectations, *, expected_models=None) -> list[CheckResult]:
+    """Check the exact long-term keys and any required operational models."""
     results = []
     for issue, horizon, lead in expectations:
         result = check_presence(
@@ -614,12 +642,22 @@ def run_tier1_simulation(post_client, expectations) -> list[CheckResult]:
                 )
                 if not matches.all():
                     raise ValueError("response contains a different issue/horizon/lead")
+                if expected_models is not None:
+                    values = frame[[col for col in ("q", "q50") if col in frame]].apply(
+                        pd.to_numeric, errors="coerce"
+                    )
+                    usable = (values.notna() & values.abs().ne(float("inf"))).any(axis=1)
+                    missing = expected_models[(issue, horizon, lead)] - set(
+                        frame.loc[usable, "model_type"]
+                    )
+                    if missing:
+                        raise ValueError("no usable forecasts for " + ", ".join(sorted(missing)))
             except (KeyError, TypeError, ValueError) as exc:
                 result.status = "FAIL"
-                result.detail = f"Invalid simulation response: {exc}"
+                result.detail = f"Invalid long-term forecast response: {exc}"
         results.append(result)
-    # The existing LT pipeline recalculates all three skill horizons, even
-    # when the simulation generates only monthly forecasts. Retain those checks.
+    # Historical skill metrics are checked across horizons independently of the
+    # forecast output scope.
     for horizon in ("month", "quarter", "season"):
         results.append(
             check_presence(
@@ -1534,6 +1572,7 @@ def validate(
     phase: str | None = None,
     baseline_path: str | None = None,
     lt_expectations: list[tuple[date, str, int]] | None = None,
+    lt_operational_models: dict[tuple[date, str, int], set[str]] | None = None,
 ) -> int:
     """Run all validation tiers and return exit code.
 
@@ -1615,7 +1654,9 @@ def validate(
     if target in ("long-term", "all"):
         if post_ready:
             t1_lt = (
-                run_tier1_simulation(post_client, lt_expectations)
+                run_tier1_simulation(
+                    post_client, lt_expectations, expected_models=lt_operational_models
+                )
                 if lt_expectations is not None
                 else run_tier1_long_term(post_client, forecast_date)
             )
@@ -1627,13 +1668,6 @@ def validate(
             # not be performed at all, which is not scoped to one module's
             # data and must never be silently dropped.
             t1_lt = [r for r in t1_lt if r.module == module_filter or r.critical]
-        # Long-term forecasts only run on specific dates per month;
-        # treat empty postprocessing results as SKIP if we have no data.
-        _apply_non_forecast_day_skip(
-            t1_lt,
-            forecast_date,
-            "long-term",
-        )
         print_results("Tier 1: Data Presence (long-term)", t1_lt)
         tier1_results.extend(t1_lt)
 
@@ -1862,11 +1896,19 @@ def main(argv: list[str] | None = None) -> int:
         help="File path for the baseline JSON (required when --phase is set).",
     )
 
-    parser.add_argument(
+    lt_scope = parser.add_mutually_exclusive_group()
+    lt_scope.add_argument(
         "--lt-simulation",
         action="append",
         metavar="MODE:YEAR:MONTH_COUNT",
         help="Validate this simulation's configured issue dates/horizon/lead (repeatable).",
+    )
+    lt_scope.add_argument(
+        "--lt-operational-manifest",
+        type=Path,
+        action="append",
+        metavar="PATH",
+        help="Validate the exact outputs planned by the operational forecast runner (repeatable).",
     )
     args = parser.parse_args(argv)
 
@@ -1886,6 +1928,21 @@ def main(argv: list[str] | None = None) -> int:
             target = "short-term"
 
     lt_expectations = None
+    lt_operational_models = None
+    if args.lt_operational_manifest:
+        if target not in {"long-term", "all"} or args.phase or args.forecast_date is None:
+            parser.error(
+                "--lt-operational-manifest requires --target long-term/all, "
+                "--forecast-date and no --phase"
+            )
+        try:
+            lt_operational_models = operational_expectations(
+                args.lt_operational_manifest, args.forecast_date
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[FAIL] Cannot read long-term operational manifest: {exc}")
+            return 1
+        lt_expectations = sorted(lt_operational_models)
     if args.lt_simulation:
         if target not in {"long-term", "all"} or args.phase:
             parser.error("--lt-simulation requires --target long-term/all and no --phase")
@@ -1938,6 +1995,11 @@ def main(argv: list[str] | None = None) -> int:
         phase=args.phase,
         baseline_path=args.baseline,
         **({"lt_expectations": lt_expectations} if lt_expectations is not None else {}),
+        **(
+            {"lt_operational_models": lt_operational_models}
+            if lt_operational_models is not None
+            else {}
+        ),
     )
 
 

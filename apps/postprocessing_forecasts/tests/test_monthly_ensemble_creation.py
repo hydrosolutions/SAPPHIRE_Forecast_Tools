@@ -540,6 +540,23 @@ class TestSkilledMeanCreation:
 class TestNaiveMeanCreation:
     """Naive Mean: simple average of ALL non-baseline models."""
 
+    def test_mixed_member_bands_without_median_are_ordered(self):
+        forecasts = _two_model_forecasts()
+        forecasts["q50"] = float("nan")
+        other_model = forecasts["model_short"] == "TFT"
+        forecasts.loc[other_model, "model_short"] = "GBT"
+        forecasts.loc[other_model, ["q05", "q10", "q90", "q95"]] = float("nan")
+        forecasts.loc[other_model, ["q25", "q75"]] = [40.0, 150.0]
+
+        joint = create_monthly_ensemble_forecasts(forecasts, _two_model_skill())
+        naive = joint.loc[joint["model_short"] == "Naive Mean"].iloc[0]
+
+        assert naive["forecasted_discharge"] == pytest.approx(110.0)
+        assert pd.isna(naive["q50"])
+        assert naive[["q05", "q10", "q25", "q75", "q90", "q95"]].tolist() == pytest.approx(
+            [80.0, 85.0, 85.0, 130.0, 130.0, 130.0]
+        )
+
     def test_naive_mean_is_simple_average(self):
         """Naive Mean = unweighted mean of all non-baseline models."""
         skill = _two_model_skill()

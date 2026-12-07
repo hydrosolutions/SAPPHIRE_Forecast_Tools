@@ -3027,8 +3027,7 @@ def _writer_calls(tree: SynthTree) -> list[str]:
     return [
         ln
         for ln in tree.calls()
-        if "module=preprocessing_runoff" in ln
-        and "script=sync_long_horizon_hydrograph.py" in ln
+        if "module=preprocessing_runoff" in ln and "script=sync_long_horizon_hydrograph.py" in ln
     ]
 
 
@@ -3129,9 +3128,7 @@ class TestLongTermOperationalPublicationWiring:
         out = result.stdout + result.stderr
         assert result.returncode == 0, out
         calls = _writer_calls(synth_tree)
-        assert calls, (
-            "writer must be called even on a no-active-mode day; output:\n" + out
-        )
+        assert calls, "writer must be called even on a no-active-mode day; output:\n" + out
         # The no-active-mode skip row must still appear.
         assert "long_term_forecasting (operational)" in out, (
             "long_term_forecasting (operational) skip row must still appear"
@@ -3144,9 +3141,7 @@ class TestLongTermOperationalPublicationWiring:
             "preprocessing_runoff",
             'if [ "$script" = "preprocessing_runoff.py" ]; then exit 1; fi',
         )
-        result = run_main(
-            synth_tree, "long-term-operational", continue_on_error=continue_on_error
-        )
+        result = run_main(synth_tree, "long-term-operational", continue_on_error=continue_on_error)
         assert result.returncode != 0
         calls = _writer_calls(synth_tree)
         assert not calls, (
@@ -3174,9 +3169,7 @@ class TestLongTermOperationalPublicationWiring:
         out = result.stdout + result.stderr
         assert result.returncode == 0, out
         # Neither runoff nor the writer may have been called.
-        assert not any(
-            "module=preprocessing_runoff" in ln for ln in synth_tree.calls()
-        ), (
+        assert not any("module=preprocessing_runoff" in ln for ln in synth_tree.calls()), (
             "runoff must not be called when the org gate skips long-term-operational"
         )
         assert not _writer_calls(synth_tree), (
@@ -3238,23 +3231,17 @@ class TestLongTermOperationalPublicationWiring:
         out = result.stdout + result.stderr
 
         if expect_nonzero_exit:
-            assert result.returncode != 0, (
-                f"lt_rc={lt_rc}: expected nonzero exit; output:\n{out}"
-            )
+            assert result.returncode != 0, f"lt_rc={lt_rc}: expected nonzero exit; output:\n{out}"
         else:
-            assert result.returncode == 0, (
-                f"lt_rc={lt_rc}: expected zero exit; output:\n{out}"
-            )
+            assert result.returncode == 0, f"lt_rc={lt_rc}: expected zero exit; output:\n{out}"
 
         if expect_long_horizon_fail_row:
             assert f"{_LONG_HORIZON_ROW}: FAIL" in out, (
-                f"lt_rc={lt_rc}: expected a FAIL row for '{_LONG_HORIZON_ROW}'; "
-                f"output:\n{out}"
+                f"lt_rc={lt_rc}: expected a FAIL row for '{_LONG_HORIZON_ROW}'; output:\n{out}"
             )
         else:
             assert _LONG_HORIZON_ROW not in out, (
-                f"lt_rc={lt_rc}: must not record any row for '{_LONG_HORIZON_ROW}'; "
-                f"output:\n{out}"
+                f"lt_rc={lt_rc}: must not record any row for '{_LONG_HORIZON_ROW}'; output:\n{out}"
             )
 
     def test_exit6_no_duplicate_failure_row(self, synth_tree):
@@ -3294,8 +3281,7 @@ class TestLongTermOperationalPublicationWiring:
 
         assert result.returncode != 0
         assert f"{_LONG_HORIZON_ROW}: FAIL" in out, (
-            "a FAIL row for the long-horizon sync must appear on fatal exit 1; "
-            f"output:\n{out}"
+            f"a FAIL row for the long-horizon sync must appear on fatal exit 1; output:\n{out}"
         )
         assert "MODULE ERROR DETAILS" in out, out
         details = out.split("MODULE ERROR DETAILS", 1)[1]
@@ -3330,9 +3316,7 @@ class TestLongTermOperationalPublicationWiring:
         result = run_main(synth_tree, "long-term-operational", continue_on_error=True)
         out = result.stdout + result.stderr
 
-        assert result.returncode != 0, (
-            "--continue-on-error must not mask a fatal publication exit"
-        )
+        assert result.returncode != 0, "--continue-on-error must not mask a fatal publication exit"
         assert f"{_LONG_HORIZON_ROW}: FAIL" in out, (
             "FAIL row must still be recorded under --continue-on-error; output:\n" + out
         )
@@ -3383,3 +3367,45 @@ class TestLongTermOperationalPublicationWiring:
             "the long-horizon log (the sub-step that failed), not the runoff log "
             "or '(no output captured)'; got:\n" + details
         )
+
+
+@pytest.mark.parametrize("target", ["daily", "long-term-operational"])
+@pytest.mark.parametrize("decision", ["exit 17", "echo not-json; exit 0", "echo '{}'; exit 0"])
+def test_long_term_schedule_error_is_not_a_quiet_day(synth_tree, target, decision):
+    synth_tree.override(
+        "long_term_forecasting",
+        f'if [ "$script" = "lt_schedule_query.py" ]; then {decision}; fi',
+    )
+
+    result = run_main(synth_tree, target, continue_on_error=True)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 1, output
+    assert "long_term_schedule: FAIL" in output, output
+    assert "Long-term schedule query failed or returned invalid JSON" in output, output
+    lt_calls = [line for line in synth_tree.calls() if "module=long_term_forecasting" in line]
+    assert len(lt_calls) == 1 and "script=lt_schedule_query.py" in lt_calls[0]
+    assert not any(
+        "script=postprocessing_operational_long_term.py" in line for line in synth_tree.calls()
+    )
+
+
+def test_operational_validation_uses_the_same_date_and_only_scheduled_manifests(synth_tree):
+    synth_tree.override(
+        "long_term_forecasting",
+        'if [ "$script" = "lt_schedule_query.py" ]; then '
+        'echo \'{"active_modes":["month_0"],"skill_metric_types":["MONTHLY"]}\'; exit 0; fi',
+    )
+    result = run_main(
+        synth_tree, "long-term-operational", extra_env={"LT_FORECAST_TODAY": "2026-11-13"}
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    schedule = next(line for line in synth_tree.calls() if "script=lt_schedule_query.py" in line)
+    forecast = next(line for line in synth_tree.calls() if "script=run_forecast.py" in line)
+    validator = next(line for line in synth_tree.calls() if "script=../validate_pipeline/" in line)
+    assert "--today 2026-11-13" in schedule
+    assert "--today 2026-11-13" in forecast
+    manifest = forecast.split("--validation-manifest ", 1)[1].split()[0]
+    assert manifest.endswith("/month_0.json")
+    assert f"--forecast-date 2026-11-13 --lt-operational-manifest {manifest}" in validator
+    assert validator.count("--lt-operational-manifest") == 1

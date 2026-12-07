@@ -182,6 +182,78 @@ def test_valid_scope_keeps_all_skill_horizons():
     ]
 
 
+@pytest.mark.parametrize("usable", [True, False])
+def test_operational_manifest_checks_only_due_leads_and_requires_due_models(tmp_path, usable):
+    manifest = tmp_path / "month_0.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "forecast_date": "2024-01-13",
+                "mode": "month_0",
+                "horizon_type": "month",
+                "horizon_value": 0,
+                "model_issue_dates": {"LR_Base": "2024-01-10"},
+            }
+        )
+    )
+    pre, post = MagicMock(), MagicMock()
+    pre.readiness_check.return_value = post.readiness_check.return_value = True
+    post.read_long_term_forecasts.return_value = pd.concat(
+        [
+            frame().assign(model_type="Naive Mean"),
+            frame().assign(model_type="LR_Base", q=1.0 if usable else float("nan")),
+        ],
+        ignore_index=True,
+    )
+    post.read_skill_metrics.return_value = pd.DataFrame({"value": [0.5]})
+    with (
+        patch.object(vp, "SAPPHIRE_API_AVAILABLE", True),
+        patch.object(vp, "SapphirePreprocessingClient", return_value=pre),
+        patch.object(vp, "SapphirePostprocessingClient", return_value=post),
+    ):
+        result = vp.main(
+            [
+                "--target",
+                "long-term",
+                "--forecast-date",
+                "2024-01-13",
+                "--lt-operational-manifest",
+                str(manifest),
+            ]
+        )
+    assert result == int(not usable)
+    post.read_long_term_forecasts.assert_called_once_with(
+        horizon_type="month",
+        horizon_value=0,
+        start_date="2024-01-10",
+        end_date="2024-01-10",
+        limit=vp.READ_LIMIT,
+    )
+    assert [call.kwargs["horizon"] for call in post.read_skill_metrics.call_args_list] == [
+        "month",
+        "quarter",
+        "season",
+    ]
+
+
+def test_missing_manifest_fails_before_api_reads(tmp_path):
+    with patch.object(vp, "validate") as validate:
+        assert (
+            vp.main(
+                [
+                    "--target",
+                    "long-term",
+                    "--forecast-date",
+                    "2024-01-13",
+                    "--lt-operational-manifest",
+                    str(tmp_path / "missing.json"),
+                ]
+            )
+            == 1
+        )
+    validate.assert_not_called()
+
+
 def test_quarter_simulation_still_runs_correctness_checks(capsys):
     pre, post = MagicMock(), MagicMock()
     pre.readiness_check.return_value = post.readiness_check.return_value = True

@@ -19,6 +19,7 @@ from lt_forecasting.forecast_models.deep_models.uncertainty_mixture import (
 # Import forecast models
 from lt_forecasting.forecast_models.LINEAR_REGRESSION import LinearRegressionModel
 from lt_forecasting.forecast_models.SciRegressor import SciRegressor
+from lt_schedule_rules import within_issue_window
 
 try:
     from sapphire_api_client import SapphireAPIError, SapphirePostprocessingClient
@@ -152,6 +153,10 @@ def nearest_scheduled_issue_date(
     """
     if not possible_forecast_months:
         raise ValueError("possible_forecast_months cannot be empty")
+    if any(type(month) is not int or not 1 <= month <= 12 for month in possible_forecast_months):
+        raise ValueError("forecast_months must contain integers from 1 to 12")
+    if not 1 <= issue_day <= 31:
+        raise ValueError("operational_issue_day must be between 1 and 31")
 
     candidates = []
     # Search +-6 months to ensure we find at least one valid month
@@ -174,11 +179,24 @@ def nearest_scheduled_issue_date(
     return min(candidates, key=lambda d: abs((today - d).days))
 
 
-def check_valid_forecast_issue_date(forecast_configs: ForecastConfig, model_name: str):
+def model_scheduled_issue_date(
+    forecast_configs: ForecastConfig, model_name: str, forecast_date: pd.Timestamp
+) -> pd.Timestamp:
+    """Resolve the issue date used by scheduling and execution for a model."""
+    return nearest_scheduled_issue_date(
+        forecast_date,
+        forecast_configs.get_operational_issue_day(),
+        forecast_configs.get_forecast_months(model_name=model_name),
+    )
+
+
+def check_valid_forecast_issue_date(
+    forecast_configs: ForecastConfig, model_name: str, forecast_date: pd.Timestamp | None = None
+) -> pd.Timestamp | None:
     # get the actual date - now - not the one in the init
     now_date = pd.Timestamp.now()
     now_date = now_date.normalize()  # only keep date part
-    today = get_today()
+    today = get_today() if forecast_date is None else forecast_date
 
     # Simple constraint: today can't be after now - we can not issue forecasts for a date in the future
     assert today <= now_date, (
@@ -186,20 +204,10 @@ def check_valid_forecast_issue_date(forecast_configs: ForecastConfig, model_name
     )
 
     # Compare when the forecast is issued and when it should be issued
-    forecast_issue_day = forecast_configs.get_operational_issue_day()
-    possible_forecast_months = forecast_configs.get_forecast_months(model_name=model_name)
-    scheduled_issue_date = nearest_scheduled_issue_date(
-        today, forecast_issue_day, possible_forecast_months
-    )
+    scheduled_issue_date = model_scheduled_issue_date(forecast_configs, model_name, today)
     day_offset = (today - scheduled_issue_date).days  # negative = early, positive = late
 
-    # If more than 5 days off, skip gracefully (not an error)
-    #
-    # IMPORTANT NOTE:
-    # Temporarily allow a wider window for the first few runs to accommodate
-    # any initial scheduling issues, but log a warning. After the first few
-    # successful runs on the server, we can tighten this back to 5 days.
-    if abs(day_offset) > 5:
+    if not within_issue_window(day_offset):
         logger.info(
             "Model %s not scheduled: %d days from issue date %s — skipping",
             model_name,
