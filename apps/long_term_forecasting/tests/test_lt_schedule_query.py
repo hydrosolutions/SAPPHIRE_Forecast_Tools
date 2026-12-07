@@ -7,32 +7,12 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lt_schedule_query import HORIZON_TYPE_TO_SKILL, day_distance, main, query_schedule
-
-
-class TestDayDistance:
-    """Tests for day-of-month distance calculation."""
-
-    def test_same_day(self):
-        assert day_distance(10, 10) == 0
-
-    def test_nearby(self):
-        assert day_distance(12, 10) == 2
-        assert day_distance(8, 10) == 2
-
-    def test_far_apart(self):
-        assert day_distance(25, 10) == 15
-
-    def test_wrap_around_end_of_month(self):
-        # Day 1 is 3 days from day 28 via wrap (30-27=3)
-        assert day_distance(1, 28) == 3
-
-    def test_wrap_around_symmetric(self):
-        assert day_distance(28, 1) == 3
+from lt_schedule_query import HORIZON_TYPE_TO_SKILL, main, query_schedule
 
 
 class TestHorizonTypeMapping:
@@ -151,12 +131,7 @@ class TestQuerySchedule:
     @patch("lt_schedule_query.ForecastConfig")
     @patch("lt_schedule_query.sl")
     def test_no_modes_active_when_far_from_all_issue_days(self, mock_sl, mock_fc_cls):
-        """Day 13: >10 days from both issue_day=1 and issue_day=25.
-
-        ISSUE_DAY_TOLERANCE is temporarily 10 (widened from 5).
-        day_distance(13, 1) = min(12, 18) = 12 > 10 → skipped
-        day_distance(13, 25) = min(12, 18) = 12 > 10 → skipped
-        """
+        """A date distant from every issue day yields an empty schedule."""
         mock_fc_cls.return_value = make_multi_mode_config(
             {
                 "month_0": {"issue_day": 1, "models": ["LR_Base"]},
@@ -442,3 +417,50 @@ class TestMainStdoutContract:
         assert "active_modes" in parsed
         assert "skipped_modes" in parsed
         assert "skill_metric_types" in parsed
+
+
+@pytest.mark.parametrize(
+    ("forecast_date", "issue_day", "months", "expected_active"),
+    [
+        ("2026-11-05", 10, [11], True),
+        ("2026-11-04", 10, [11], False),
+        ("2026-11-15", 10, [11], True),
+        ("2026-11-16", 10, [11], False),
+        ("2026-11-20", 10, list(range(1, 13)), False),
+        ("2026-03-01", 25, [2], True),
+        ("2026-01-31", 6, [2], False),
+        ("2024-03-01", 31, [2], True),
+        ("2026-01-01", 27, [12], True),
+    ],
+)
+@patch("lt_schedule_query.ForecastConfig")
+@patch("lt_schedule_query.sl")
+def test_exact_calendar_window(
+    mock_sl, mock_fc_cls, forecast_date, issue_day, months, expected_active
+):
+    mock_fc_cls.return_value = make_mock_config(
+        modes=["month_0"],
+        issue_day=issue_day,
+        models=["LR_Base"],
+        forecast_months_map={"LR_Base": months},
+    )
+
+    schedule = query_schedule(pd.Timestamp(forecast_date))
+
+    assert schedule["active_modes"] == (["month_0"] if expected_active else [])
+    assert schedule["skill_metric_types"] == (["MONTHLY"] if expected_active else [])
+    assert ("month_0" in schedule["skipped_modes"]) is not expected_active
+
+
+@patch("lt_schedule_query.ForecastConfig")
+@patch("lt_schedule_query.sl")
+def test_invalid_member_calendar_fails_schedule_query(mock_sl, mock_fc_cls):
+    mock_fc_cls.return_value = make_mock_config(
+        modes=["month_0"],
+        issue_day=10,
+        models=["LR_Base"],
+        forecast_months_map={"LR_Base": []},
+    )
+
+    with pytest.raises(ValueError, match=r"Invalid schedule for month_0/LR_Base:.*cannot be empty"):
+        query_schedule(pd.Timestamp("2026-11-10"))

@@ -25,6 +25,11 @@ lands the scheduler behaves identically and the CLI JSON is byte-for-byte what i
 **INFRA-022** (schedule-aware gating), **INFRA-021** (ships atomically with the gating),
 **LTF-007** (10-vs-5 window mismatch — the *second* consumer of the extracted tolerance).
 
+**Implementation update, 2026-12-07.** The test-server failure is reproducible on the current
+deployment branch. The revised [LTF-007 plan](../issues/high_prio_gi_draft_ltf_schedule_vs_execution_window_mismatch.md)
+proposes landing the shared exact calendar check with the operational fix. Keep the flat module
+placement from this revision. The steps below record the earlier behavior-preserving proposal.
+
 ---
 
 ## Why the placement changed (rev 4)

@@ -286,8 +286,8 @@ script="$1"
 shift || true
 printf 'CALL module=@MODULE@ script=%s args=%s lt_forecast_mode=%s mode=%s\\n' \\
     "$script" "$*" "${lt_forecast_mode:-}" "${SAPPHIRE_PREDICTION_MODE:-}" >> "@CALL_LOG@"
-@LT_STUB@
 @DECISION@
+@LT_STUB@
 exit 0
 """
 

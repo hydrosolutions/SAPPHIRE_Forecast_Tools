@@ -90,11 +90,7 @@ class TestCheckValidForecastIssueDate:
 
     @patch("lt_utils.get_today")
     def test_returns_none_when_outside_window(self, mock_get_today):
-        """When >10 days from issue date, returns None (not raises).
-
-        The tolerance is temporarily widened from 5 to 10 days
-        (see lt_utils.py check_valid_forecast_issue_date).
-        """
+        """When outside the operational window, return None."""
         mock_get_today.return_value = pd.Timestamp("2024-03-25")
         config = self._make_mock_config(issue_day=10)
 
@@ -149,7 +145,9 @@ def test_save_forecast_uses_selected_backend(db_enabled, db_success, is_hindcast
         patch("lt_utils.save_forecast_to_csv", return_value=True) as csv,
         patch("lt_utils.append_forecast_to_hindcast") as append,
     ):
-        result = save_forecast(forecast, "SM_GBT", "/unused", horizon_value=2, is_hindcast=is_hindcast)
+        result = save_forecast(
+            forecast, "SM_GBT", "/unused", horizon_value=2, is_hindcast=is_hindcast
+        )
         assert result is (db_success if db_enabled else True)
         if db_enabled:
             db.assert_called_once_with(
@@ -158,7 +156,10 @@ def test_save_forecast_uses_selected_backend(db_enabled, db_success, is_hindcast
         else:
             db.assert_not_called()
         csv.assert_called_once_with(
-            forecast_df=forecast, output_path="/unused", model_name="SM_GBT", is_hindcast=is_hindcast
+            forecast_df=forecast,
+            output_path="/unused",
+            model_name="SM_GBT",
+            is_hindcast=is_hindcast,
         )
         assert append.call_count == (0 if is_hindcast else 1)
 

@@ -320,19 +320,24 @@ class TestEnforceQuantileMonotonicity:
         assert result["q05"].isna().all()
         assert result["q95"].isna().all()
 
-    def test_mixed_nan_rows_untouched(self):
-        """Rows with partial NaN are not modified (prevents fake values)."""
+    def test_crossings_are_corrected_across_missing_quantiles(self):
+        """Correct the available bounds while preserving every missing quantile."""
         df = pd.DataFrame(
             {
                 "q05": [np.nan],
-                "q25": [20.0],
-                "q75": [15.0],  # crossed, but row has NaN q05
+                "q10": [12.0],
+                "q25": [10.0],
+                "q50": [np.nan],
+                "q75": [8.0],
+                "q90": [11.0],
                 "q95": [25.0],
             }
         )
-        result = enforce_quantile_monotonicity(df, ["q05", "q25", "q75", "q95"])
-        # Should NOT correct q75 because q05 is NaN
-        assert result["q75"].iloc[0] == 15.0
+        result = enforce_quantile_monotonicity(df, df.columns.tolist())
+        expected = pd.DataFrame(
+            [[np.nan, 12.0, 12.0, np.nan, 12.0, 12.0, 25.0]], columns=df.columns
+        )
+        pd.testing.assert_frame_equal(result, expected)
 
     def test_mixed_rows_only_non_nan_corrected(self):
         """DataFrame with both all-NaN (LR) and non-NaN (ML) rows."""

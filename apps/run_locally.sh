@@ -297,98 +297,50 @@ format_duration() {
     fi
 }
 
-# Check if today's day-of-month is within ±5 days of any long-term issue day.
-# Uses LT_FORECAST_TODAY override if set, otherwise today's real date.
-# Sets LT_GATE_DAY, LT_GATE_ISSUE_DAYS, and LT_ACTIVE_WINDOW (nearest
-# matching issue day, e.g. "10" or "25") for use in log messages and
-# window-aware pipeline logic.
-is_lt_issue_window() {
-    local issue_days="${LT_OPERATIONAL_ISSUE_DAYS:-10 25}"
-    LT_GATE_ISSUE_DAYS="$issue_days"
+# Resolve the active long-term modes and skill types from the Python scheduler.
+query_lt_schedule() {
+    local today_args=()
+    if [ -n "${LT_FORECAST_TODAY:-}" ]; then
+        today_args=(--today "$LT_FORECAST_TODAY")
+    fi
+
+    LT_ACTIVE_MODES=""
+    LT_SKILL_METRIC_TYPES=""
     LT_ACTIVE_WINDOW=""
 
-    local today_dom
-    if [ -n "${LT_FORECAST_TODAY:-}" ]; then
-        # Extract day from YYYY-MM-DD (macOS then GNU fallback)
-        today_dom=$(date -j -f "%Y-%m-%d" "${LT_FORECAST_TODAY}" "+%d" 2>/dev/null \
-                    || date -d "${LT_FORECAST_TODAY}" "+%d" 2>/dev/null)
-        today_dom=$((10#$today_dom))
-    else
-        today_dom=$((10#$(date "+%d")))
-    fi
-    LT_GATE_DAY="$today_dom"
+    local CURRENT_MODULE_LOG="${ERROR_DIR}/lt_schedule_query.log"
+    local start json_output schedule_fields
+    start=$(get_timestamp)
+    > "$CURRENT_MODULE_LOG"
 
-    local best_day=""
-    local best_diff=999
-    for issue_day in $issue_days; do
-        local diff=$(( today_dom - issue_day ))
-        if [ $diff -lt 0 ]; then diff=$(( -diff )); fi
-        # Also check wrap-around (e.g., day 1 near day 28+)
-        local wrap_diff=$(( 30 - diff ))
-        if [ $wrap_diff -lt $diff ]; then diff=$wrap_diff; fi
-        if [ $diff -le 5 ] && [ $diff -lt $best_diff ]; then
-            best_diff=$diff
-            best_day=$issue_day
+    # run_in_venv adds logging before the query's JSON line.
+    if json_output=$(run_in_venv long_term_forecasting lt_schedule_query.py \
+        -- "${today_args[@]+"${today_args[@]}"}") &&
+        schedule_fields=$(printf '%s\n' "$json_output" | tail -n 1 | python3 -c '
+import json
+import sys
+
+schedule = json.load(sys.stdin)
+fields = []
+for key in ("active_modes", "skill_metric_types"):
+    values = schedule[key]
+    if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+        raise ValueError(f"{key} must be a list of nonempty strings")
+    fields.append(" ".join(values))
+print("\t".join(fields))
+' 2>>"$CURRENT_MODULE_LOG"); then
+        LT_ACTIVE_MODES="${schedule_fields%%$'\t'*}"
+        LT_SKILL_METRIC_TYPES="${schedule_fields#*$'\t'}"
+        if [ -n "$LT_ACTIVE_MODES" ]; then
+            LT_ACTIVE_WINDOW="active"
         fi
-    done
-
-    if [ -n "$best_day" ]; then
-        LT_ACTIVE_WINDOW="$best_day"
+        log INFO "Schedule query: active_modes=[${LT_ACTIVE_MODES}] skill_types=[${LT_SKILL_METRIC_TYPES}]"
         return 0
     fi
+
+    log ERROR "Long-term schedule query failed or returned invalid JSON. See $CURRENT_MODULE_LOG"
+    record_result "long_term_schedule" "FAIL" "$(( $(get_timestamp) - start ))" "$CURRENT_MODULE_LOG"
     return 1
-}
-
-# Query the Python schedule helper to determine which long-term modes
-# are active today.  Sets LT_ACTIVE_MODES (space-separated mode names),
-# LT_SKILL_METRIC_TYPES (space-separated), and LT_ACTIVE_WINDOW (non-empty
-# if any modes are active).  Falls back to is_lt_issue_window() on failure.
-query_lt_schedule() {
-    local today_arg=""
-    if [ -n "${LT_FORECAST_TODAY:-}" ]; then
-        today_arg="--today ${LT_FORECAST_TODAY}"
-    fi
-
-    local json_output
-    json_output=$(run_in_venv long_term_forecasting lt_schedule_query.py \
-        -- $today_arg 2>/dev/null) || {
-        log WARN "lt_schedule_query.py failed, falling back to is_lt_issue_window"
-        if is_lt_issue_window; then
-            LT_ACTIVE_MODES="${LT_OPERATIONAL_MODES:-month_0 month_1 month_2 month_3 month_4 month_5 month_6 month_7 month_8 month_9}"
-            if [ "$LT_ACTIVE_WINDOW" = "25" ]; then
-                LT_SKILL_METRIC_TYPES="MONTHLY QUARTERLY SEASONAL"
-            else
-                LT_SKILL_METRIC_TYPES="MONTHLY"
-            fi
-        else
-            LT_ACTIVE_MODES=""
-            LT_SKILL_METRIC_TYPES=""
-            LT_ACTIVE_WINDOW=""
-        fi
-        return 0
-    }
-
-    # Parse JSON output — run_in_venv contaminates stdout with log lines;
-    # the JSON is always the last line, so extract it with tail.
-    LT_ACTIVE_MODES=$(echo "$json_output" | tail -n 1 | python3 -c "
-import sys, json
-d = json.load(sys.stdin)
-print(' '.join(d.get('active_modes', [])))
-" 2>/dev/null) || LT_ACTIVE_MODES=""
-
-    LT_SKILL_METRIC_TYPES=$(echo "$json_output" | tail -n 1 | python3 -c "
-import sys, json
-d = json.load(sys.stdin)
-print(' '.join(d.get('skill_metric_types', [])))
-" 2>/dev/null) || LT_SKILL_METRIC_TYPES=""
-
-    if [ -n "$LT_ACTIVE_MODES" ]; then
-        LT_ACTIVE_WINDOW="active"  # non-empty signals active
-    else
-        LT_ACTIVE_WINDOW=""
-    fi
-
-    log INFO "Schedule query: active_modes=[${LT_ACTIVE_MODES}] skill_types=[${LT_SKILL_METRIC_TYPES}]"
 }
 
 record_result() {
@@ -916,6 +868,7 @@ run_long_term_forecasting() {
 }
 
 run_long_term_forecasting_operational() {
+    local validation_dir="${1:-}"
     banner "Module: long_term_forecasting (operational)"
     local start
     start=$(get_timestamp)
@@ -944,11 +897,16 @@ run_long_term_forecasting_operational() {
 
     CURRENT_MODULE_LOG="${ERROR_DIR}/long_term_forecasting_operational.log"
     > "$CURRENT_MODULE_LOG"
+    local mode mode_args
     for mode in $modes; do
+        mode_args=("${run_args[@]}")
+        if [ -n "$validation_dir" ]; then
+            mode_args+=(--validation-manifest "$validation_dir/$mode.json")
+        fi
         log INFO "  Mode: ${mode} (operational)"
         if ! run_in_venv long_term_forecasting run_forecast.py \
             "lt_forecast_mode=${mode}" \
-            -- "${run_args[@]}"; then
+            -- "${mode_args[@]}"; then
             log WARN "  ${mode} failed, continuing with next mode"
             any_failed=true
         fi
@@ -1525,14 +1483,15 @@ run_recalculate_long_term_skill_metrics() {
 
 run_api_validation() {
     local target="${1:-short-term}"
+    if [ "$#" -gt 0 ]; then shift; fi
     banner "API Data Validation"
     local start
     start=$(get_timestamp)
 
     CURRENT_MODULE_LOG="${ERROR_DIR}/api_validation.log"
     > "$CURRENT_MODULE_LOG"
-    local validation_args=()
-    if [ "$target" = long-term ] || [ "$target" = all ]; then
+    local validation_args=("$@")
+    if [ "$#" -eq 0 ] && { [ "$target" = long-term ] || [ "$target" = all ]; }; then
         validation_args=(${LT_SIMULATION_VALIDATION_ARGS[@]+"${LT_SIMULATION_VALIDATION_ARGS[@]}"})
     fi
     run_in_venv postprocessing_forecasts ../validate_pipeline/validate_pipeline.py \
@@ -1700,9 +1659,11 @@ run_long_term_operational_pipeline() {
         return 0
     fi
 
+    # Keep the scheduler and every model on the same reference date.
+    local LT_FORECAST_TODAY="${LT_FORECAST_TODAY:-$(date +%F)}"
     # Determine which modes are active today (config-aware)
     if [ -z "${LT_ACTIVE_WINDOW:-}" ]; then
-        query_lt_schedule
+        query_lt_schedule || return 1
     fi
 
     # Phase 1: Preprocessing (shared, runs once)
@@ -1750,7 +1711,17 @@ run_long_term_operational_pipeline() {
     log INFO "Active modes: ${LT_ACTIVE_MODES}"
 
     # Phase 2: Generate forecasts (only active modes)
-    run_long_term_forecasting_operational || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
+    local manifest_dir mode
+    if ! manifest_dir=$(mktemp -d "$LOG_DIR/lt-manifests.XXXXXX"); then
+        log ERROR "Could not create long-term validation manifest directory"
+        return 1
+    fi
+    log INFO "Long-term validation manifests: $manifest_dir"
+    local validation_args=(--forecast-date "$LT_FORECAST_TODAY")
+    for mode in $LT_ACTIVE_MODES; do
+        validation_args+=(--lt-operational-manifest "$manifest_dir/$mode.json")
+    done
+    run_long_term_forecasting_operational "$manifest_dir" || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
 
     # Phase 3: Operational postprocessing
     run_postprocessing_long_term || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
@@ -1765,7 +1736,7 @@ run_long_term_operational_pipeline() {
     # Phase 5: Maintenance gap-fill (creates ensembles using skill metrics)
     run_maintenance_postprocessing_long_term || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
 
-    run_api_validation "long-term"
+    run_api_validation long-term "${validation_args[@]}"
 }
 
 run_all() {
@@ -1919,22 +1890,24 @@ run_daily_pipeline() {
     if should_skip_module long_term_forecasting; then
         log INFO "Phase 5: Skipping long-term forecasting (not required for ${ORG} org)"
         record_skip "long_term_forecasting (operational)" "not required for ${ORG} org"
-    else
-        query_lt_schedule
-        if [ -n "${LT_ACTIVE_WINDOW:-}" ]; then
-            log INFO "Phase 5: Long-term forecasting (active modes: ${LT_ACTIVE_MODES})"
-            run_long_term_forecasting_operational || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
-            run_postprocessing_long_term || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
-            if [ -n "${LT_SKILL_METRIC_TYPES:-}" ]; then
-                run_recalculate_long_term_skill_metrics "$LT_SKILL_METRIC_TYPES" || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
-            else
-                run_recalculate_long_term_skill_metrics "MONTHLY" || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
-            fi
-            run_maintenance_postprocessing_long_term || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
-        else
-            log INFO "Phase 5: Skipping long-term forecasting — no modes active today"
-            record_skip "long_term_forecasting (operational)" "no modes active today"
+    elif ! query_lt_schedule; then
+        if [ "$CONTINUE_ON_ERROR" = false ]; then
+            PIPELINE_ABORTED=true
+            return 1
         fi
+    elif [ -n "${LT_ACTIVE_WINDOW:-}" ]; then
+        log INFO "Phase 5: Long-term forecasting (active modes: ${LT_ACTIVE_MODES})"
+        run_long_term_forecasting_operational || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
+        run_postprocessing_long_term || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
+        if [ -n "${LT_SKILL_METRIC_TYPES:-}" ]; then
+            run_recalculate_long_term_skill_metrics "$LT_SKILL_METRIC_TYPES" || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
+        else
+            run_recalculate_long_term_skill_metrics "MONTHLY" || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
+        fi
+        run_maintenance_postprocessing_long_term || { [ "$CONTINUE_ON_ERROR" = false ] && { PIPELINE_ABORTED=true; return 1; }; }
+    else
+        log INFO "Phase 5: Skipping long-term forecasting — no modes active today"
+        record_skip "long_term_forecasting (operational)" "no modes active today"
     fi
 
     run_api_validation "daily"
@@ -2404,10 +2377,8 @@ Environment variables:
   LT_SIMULATE_YEARS                  Space-separated years to simulate (default: 2024)
   LT_SIMULATE_NUM_MONTHS             Months to simulate per year (default: 1)
   LT_SIMULATE_MODES                  Space-separated month modes to run (default: "0")
-  LT_OPERATIONAL_MODES                Month modes for long-term-operational (default: "0 1 2 3 4 5 6 7 8 9")
-  LT_FORECAST_TODAY                   Override today's date for run_forecast.py (YYYY-MM-DD)
-  LT_OPERATIONAL_ISSUE_DAYS            Days of month for LT issue window (default: "10 25").
-                                        25th runs all horizons; 10th runs monthly only.
+  LT_OPERATIONAL_MODES                Month mode overrides when no modes were supplied by the scheduler
+  LT_FORECAST_TODAY                   Override the long-term schedule and forecast date (YYYY-MM-DD)
   POSTPROCESSING_GAPFILL_WINDOW_MONTHS  Lookback for long-term gap-fill (default: 3)
   RUNOFF_LONG_HORIZON_TARGET_YEAR        Optional target year for monthly/seasonal runoff
                                         hydrograph rows in maintenance:preprocessing_runoff.

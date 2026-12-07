@@ -10,6 +10,13 @@ the top, under a `## YYYY-MM-DD` heading.
 
 ---
 
+## 2026-12-07
+
+**LTF-007** confirmed on the deployment branch with a fixed-date scheduler, CLI and Luigi
+replay. Raised to High and updated the plan for a shared five-day calendar rule, clean skips,
+and removal of the local runner's guessed schedule. The November 30 regression keeps months
+1–3 active while skipping month 0. A due-model delivery error still fails the workflow.
+
 ## 2026-11-26
 
 **PP-076** marked Complete and archived after the owner confirmed [PR #551](https://github.com/hydrosolutions/SAPPHIRE_Forecast_Tools/pull/551) merged into `maxat_sapphire_2` (`d614313e`). Latest-issue monthly maintenance, including month_0, passed live validation and wrote two missing ensemble rows without reducing existing finite coverage. Full tests, independent review and Docker smoke passed; the daily pipeline passed 18 execution stages, with seven additional explicit short-term checks. Known INFRA-027 boundary-validator failures and unfillable input/skill gaps remain documented; merge is not deployment.

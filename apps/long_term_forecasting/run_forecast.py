@@ -17,14 +17,16 @@ logging.getLogger("graphviz").setLevel(logging.WARNING)
 
 import os
 import sys
+import tempfile
 import time
 import traceback
-from typing import Any
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from __init__ import (
     SAPPHIRE_API_AVAILABLE,
+    get_today,
     initialize_today,
     logger,
 )
@@ -36,6 +38,7 @@ from lt_recovery import apply_success_flag
 from lt_utils import (
     check_valid_forecast_issue_date,
     create_model_instance,
+    map_model_name_to_model_type,
     save_forecast,
 )
 from post_process_lt_forecast import post_process_lt_forecast
@@ -219,15 +222,26 @@ def run_single_model(
     station_codes: list[str] | None = None,
     recovery_flag: int | None = None,
     forecast_writer=None,
-) -> dict[str, Any]:
+    *,
+    issue_date: pd.Timestamp | None = None,
+    verify_issue_date: bool = False,
+) -> bool:
     """
-    Run a single forecast model and return the results.
+    Run a single forecast model and return whether execution and delivery succeeded.
 
     Args:
         recovery_flag: When set, rows carrying a value are persisted with this
             flag instead of 0. Used by the dated recovery path to mark
             regenerated rows. Rows with a missing/NaN value keep flag 2.
+        issue_date: Effective model date already resolved by the forecast runner.
     """
+    today = issue_date
+    if today is None:
+        today = check_valid_forecast_issue_date(
+            forecast_configs=forecast_configs, model_name=model_name
+        )
+        if today is None:
+            return False
 
     # Load configurations
     configs = forecast_configs.get_model_specific_config(model_name=model_name)
@@ -339,15 +353,6 @@ def run_single_model(
         f"Head of temporal data after processing dependencies for model {model_name}:\n{temporal_data.head()}"
     )
 
-    today = check_valid_forecast_issue_date(
-        forecast_configs=forecast_configs, model_name=model_name
-    )
-
-    # None means this model is not scheduled for today — skip gracefully
-    if today is None:
-        logger.warning(f"Model {model_name} not scheduled for today, skipping")
-        return False  # skip is a failure
-
     logger.info(f"Can model {model_name} be run? {'Yes' if can_be_run else 'No'}")
 
     if can_be_run:
@@ -402,6 +407,16 @@ def run_single_model(
         observed_discharge_data=temporal_data,
         raw_forecast=forecast,
     )
+    if verify_issue_date and not forecast.empty:
+        # The API writer omits placeholders with a missing issue date or validity bound.
+        dates = forecast[["date", "valid_from", "valid_to"]].apply(pd.to_datetime)
+        stored_dates = dates.loc[dates.notna().all(axis=1), "date"].dt.normalize()
+        if stored_dates.empty:
+            raise ValueError(f"No publishable forecast rows for {model_name} on {today.date()}")
+        if not stored_dates.eq(today).all():
+            raise ValueError(
+                f"Forecast dates for {model_name} do not match planned issue {today.date()}"
+            )
     # Round all numeric columns to 2 decimals after post-processing
     numeric_cols = forecast.select_dtypes(include=[np.number]).columns
     forecast[numeric_cols] = forecast[numeric_cols].round(2)
@@ -436,11 +451,11 @@ def run_forecast(
     models_to_run: list[str] | None = None,
     forecast_mode: str = None,
     recovery_flag: int | None = None,
-):
+    *,
+    validation_manifest: Path | None = None,
+) -> bool:
     # Setup Environment
     sl.load_environment()
-    station_codes = _read_station_codes()
-
     # Now we setup the configurations
     forecast_config = ForecastConfig()
 
@@ -448,7 +463,6 @@ def run_forecast(
         forecast_mode = os.getenv("lt_forecast_mode")
 
     forecast_config.load_forecast_config(forecast_mode=forecast_mode)
-    forcing_HRU = forecast_config.get_forcing_HRU()
 
     if models_to_run is None:
         models_to_run = []
@@ -463,46 +477,83 @@ def run_forecast(
         f"Starting forecast run. Forecast all: {forecast_all}. Models to run: {models_to_run}"
     )
 
-    # Data Interface - use DB interface if SAPPHIRE API is available
+    ordered_models = forecast_config.get_model_execution_order()
+    if not forecast_all:
+        ordered_models = [m for m in ordered_models if m in models_to_run]
+
+    forecast_date = get_today()
+    issue_dates = {}
+    execution_is_success = {}
+    for model_name in ordered_models:
+        try:
+            issue_date = check_valid_forecast_issue_date(
+                forecast_configs=forecast_config, model_name=model_name, forecast_date=forecast_date
+            )
+        except (ValueError, AssertionError) as exc:
+            logger.error("Invalid issue date for model %s: %s", model_name, exc)
+            execution_is_success[model_name] = False
+            continue
+        if issue_date is not None:
+            issue_dates[model_name] = issue_date
+
+    if validation_manifest is not None:
+        if not issue_dates or execution_is_success:
+            logger.error(
+                "Cannot plan validation for mode %s with no due models or invalid dates",
+                forecast_mode,
+            )
+            return False
+        manifest = {
+            "forecast_date": forecast_date.date().isoformat(),
+            "mode": forecast_mode,
+            "horizon_type": forecast_config.get_horizon_type(),
+            "horizon_value": forecast_config.get_operational_month_lead_time(),
+            "model_issue_dates": {
+                map_model_name_to_model_type(model): issue.date().isoformat()
+                for model, issue in issue_dates.items()
+            },
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=validation_manifest.parent, delete=False
+        ) as output:
+            json.dump(manifest, output)
+        os.replace(output.name, validation_manifest)
+
+    if not issue_dates:
+        if execution_is_success:
+            return False
+        logger.info("No models scheduled. Forecast run skipped.")
+        return True
+
+    station_codes = _read_station_codes()
     if SAPPHIRE_API_AVAILABLE:
         logger.info("Using DataInterfaceDB (database backend)")
         data_interface = DataInterfaceDB(station_codes=station_codes)
     else:
         logger.info("Using DataInterface (CSV backend)")
         data_interface = DataInterface()
-    base_data_dict = data_interface.get_base_data(forcing_HRU=forcing_HRU)
+    base_data_dict = data_interface.get_base_data(forcing_HRU=forecast_config.get_forcing_HRU())
 
     temporal_data = base_data_dict["temporal_data"]
     static_data = base_data_dict["static_data"]
     offset_base = base_data_dict["offset_date_base"]
     offset_discharge = base_data_dict["offset_date_discharge"]
-
-    ordered_models = forecast_config.get_model_execution_order()
-    execution_is_success = {}
     model_dependencies = forecast_config.get_model_dependencies()
 
-    if not forecast_all:
-        # Filter ordered_models to only include those in models_to_run
-        ordered_models = [m for m in ordered_models if m in models_to_run]
-        # we check dependencies again in the run_single_model function
-        ignore_initial_dependencies = True
-    else:
-        ignore_initial_dependencies = False
-
-    for model_name in ordered_models:
+    for model_name, issue_date in issue_dates.items():
         # Wait 5 seconds between model runs to avoid potential file access conflicts
         time.sleep(5)
         dependencies = model_dependencies.get(model_name, [])
         # Check if dependencies were successful
         deps_success = all(execution_is_success.get(dep, False) for dep in dependencies)
 
-        if not deps_success and not ignore_initial_dependencies:
+        if not deps_success and forecast_all:
             logger.error(f"Skipping model {model_name} due to failed dependencies: {dependencies}")
             execution_is_success[model_name] = False
             continue
 
         try:
-            sucess = run_single_model(
+            success = run_single_model(
                 data_interface=data_interface,
                 forecast_configs=forecast_config,
                 model_name=model_name,
@@ -512,8 +563,10 @@ def run_forecast(
                 offset_discharge=offset_discharge,
                 station_codes=station_codes,
                 recovery_flag=recovery_flag,
+                issue_date=issue_date,
+                verify_issue_date=validation_manifest is not None,
             )
-            execution_is_success[model_name] = sucess
+            execution_is_success[model_name] = success
         except Exception as e:
             logger.error(f"Error running model {model_name}: {e}")
             # get the full traceback
@@ -525,8 +578,11 @@ def run_forecast(
     logger.info("\n" + "=" * 50)
     logger.info("FORECAST SUMMARY")
     logger.info("=" * 50)
-    for model_name, success in execution_is_success.items():
-        status = "SUCCESS" if success else "FAILED"
+    for model_name in ordered_models:
+        if model_name in execution_is_success:
+            status = "SUCCESS" if execution_is_success[model_name] else "FAILED"
+        else:
+            status = "SKIPPED"
         logger.info(f"{model_name}: {status}")
     logger.info("=" * 50 + "\n")
 
@@ -579,8 +635,13 @@ Examples:
             "date/mode does not qualify)."
         ),
     )
+    parser.add_argument(
+        "--validation-manifest", type=Path, help="Write the exact outputs expected by this run"
+    )
 
     args = parser.parse_args()
+    if args.validation_manifest is not None and (args.today is None or args.recover):
+        parser.error("--validation-manifest requires --today and ordinary forecasting")
 
     # Determine recalibrate_all flag and models to run
     recalibrate_all = args.all or args.today is not None
@@ -624,5 +685,9 @@ Examples:
 
     initialize_today(today)
 
-    success = run_forecast(forecast_all=recalibrate_all, models_to_run=models_to_run)
+    success = run_forecast(
+        forecast_all=recalibrate_all,
+        models_to_run=models_to_run,
+        validation_manifest=args.validation_manifest,
+    )
     sys.exit(0 if success else 1)
