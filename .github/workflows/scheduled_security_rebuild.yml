@@ -307,6 +307,8 @@ jobs:
         with:
           context: .
           file: ./apps/preprocessing_gateway/Dockerfile
+          secrets: |
+            recap_github_token=${{ secrets.RECAP_GITHUB_TOKEN }}
           push: true
           tags: |
             ${{ env.PREPG_IMAGE_NAME }}:latest

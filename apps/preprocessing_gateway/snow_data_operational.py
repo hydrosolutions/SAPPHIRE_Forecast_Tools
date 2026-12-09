@@ -20,6 +20,7 @@ import pandas as pd
 # The forecast tools can be used without access to the sapphire data gateay but
 # the full power of the tools is only available with access to the data gateway.
 # pip install git+https://github.com/hydrosolutions/sapphire-dg-client.git
+from recap_gateway import RecapForcingError, RecapGateway, recap_snow_variables, use_recap_gateway
 from sapphire_dg_client import snow_model
 
 # SAPPHIRE API client for writing to the SAPPHIRE preprocessing API
@@ -606,7 +607,7 @@ def _assemble_snow_forecast_fallback(
     return deduped.drop(columns=["_issue_date"])
 
 
-def get_snow_data_operational(client, hru, variable, date, dg_path, save_path):
+def get_snow_data_operational(client, hru, variable, date, dg_path, save_path, forecast_date=None):
     """
     Get snow data for a given HRU and variable from the Sapphire Data
     Gateway.
@@ -659,63 +660,77 @@ def get_snow_data_operational(client, hru, variable, date, dg_path, save_path):
     # which has no assembler call to be inconsistent with.
     api_reference_date = None
 
-    # Fetch from Data Gateway
-    try:
-        outpath = client.get_operational(
-            hru_code=hru, date=date, parameter=variable, directory=dg_path
-        )
-    except Exception as e:
-        if not dg_utils.is_snow_operational_gap_error(e):
-            logger.error(
-                "Error getting snow data from Data Gateway for HRU %s, %s: %s",
+    if isinstance(client, RecapGateway):
+        api_reference_date = pd.Timestamp(forecast_date)
+        try:
+            df_transformed = client.operational_snow(
+                hru, variable, pd.Timestamp(date).date(), api_reference_date.date()
+            )
+        except RecapForcingError as exc:
+            logger.error("Error getting Recap snow for HRU %s, %s: %s", hru, variable, exc)
+            return False
+        if not old_dataframe.empty:
+            old_dataframe = old_dataframe.loc[old_dataframe.date.le(df_transformed.date.max())]
+    else:
+        # Fetch from Data Gateway
+        try:
+            outpath = client.get_operational(
+                hru_code=hru, date=date, parameter=variable, directory=dg_path
+            )
+        except Exception as e:
+            if not dg_utils.is_snow_operational_gap_error(e):
+                logger.error(
+                    "Error getting snow data from Data Gateway for HRU %s, %s: %s",
+                    hru,
+                    variable,
+                    dg_utils.redact_api_key(str(e)),
+                )
+                return False
+
+            # PREPG-025: get_operational is all-or-nothing from its
+            # start_date to the forecast horizon, so a single missing
+            # interior day voids the entire response. Fall back to
+            # assembling the recent window from per-issue-date
+            # snow-forecast calls, whose overlapping windows cover a
+            # single absent issue date.
+            logger.warning(
+                "Operational snow data gap for HRU %s, %s: %s. Falling back "
+                "to per-issue-date snow-forecast assembly (PREPG-025).",
                 hru,
                 variable,
                 dg_utils.redact_api_key(str(e)),
             )
-            return False
-
-        # PREPG-025: get_operational is all-or-nothing from its
-        # start_date to the forecast horizon, so a single missing
-        # interior day voids the entire response. Fall back to
-        # assembling the recent window from per-issue-date
-        # snow-forecast calls, whose overlapping windows cover a
-        # single absent issue date.
-        logger.warning(
-            "Operational snow data gap for HRU %s, %s: %s. Falling back "
-            "to per-issue-date snow-forecast assembly (PREPG-025).",
-            hru,
-            variable,
-            dg_utils.redact_api_key(str(e)),
-        )
-        existing_codes = set(old_dataframe["code"].astype(str)) if not old_dataframe.empty else None
-        api_reference_date = pd.Timestamp.today()
-        df_transformed = _assemble_snow_forecast_fallback(
-            client,
-            hru,
-            variable,
-            dg_path,
-            existing_codes=existing_codes,
-            reference_date=api_reference_date,
-        )
-        if df_transformed is None:
-            logger.error(
-                "Fallback snow-forecast assembly could not cover the "
-                "required window for HRU %s, %s; nothing written.",
+            existing_codes = (
+                set(old_dataframe["code"].astype(str)) if not old_dataframe.empty else None
+            )
+            api_reference_date = pd.Timestamp.today()
+            df_transformed = _assemble_snow_forecast_fallback(
+                client,
                 hru,
                 variable,
+                dg_path,
+                existing_codes=existing_codes,
+                reference_date=api_reference_date,
             )
-            return False
-    else:
-        # Read the downloaded data
-        try:
-            df = pd.read_csv(outpath)
-        except Exception as e:
-            logger.error("Error reading downloaded file %s: %s", outpath, e)
-            return False
+            if df_transformed is None:
+                logger.error(
+                    "Fallback snow-forecast assembly could not cover the "
+                    "required window for HRU %s, %s; nothing written.",
+                    hru,
+                    variable,
+                )
+                return False
+        else:
+            # Read the downloaded data
+            try:
+                df = pd.read_csv(outpath)
+            except Exception as e:
+                logger.error("Error reading downloaded file %s: %s", outpath, e)
+                return False
 
-        # Transform the data
-        df_transformed = dg_utils.transform_snow_data(df, variable)
-        df_transformed["date"] = pd.to_datetime(df_transformed["date"])
+            # Transform the data
+            df_transformed = dg_utils.transform_snow_data(df, variable)
+            df_transformed["date"] = pd.to_datetime(df_transformed["date"])
 
     logger.info(
         "  Data Gateway returned %d rows, dates %s to %s",
@@ -755,8 +770,16 @@ def get_snow_data_operational(client, hru, variable, date, dg_path, save_path):
 
     # Write to SAPPHIRE API (if enabled)
     try:
+        sync_mode = os.getenv("SAPPHIRE_SYNC_MODE", "operational").lower()
+        # Maintenance and initial sync use the merged history to repair gaps
+        # in the API. Operational Recap sync uses freshly fetched values.
+        publish_data = (
+            df_transformed
+            if isinstance(client, RecapGateway) and sync_mode not in {"maintenance", "initial"}
+            else df_combined
+        )
         written = dg_utils.write_snow_to_api(
-            df_combined, variable, hru, reference_date=api_reference_date
+            publish_data, variable, hru, reference_date=api_reference_date
         )
         # Run consistency check only if data was actually written
         if written:
@@ -781,7 +804,7 @@ def get_snow_data_operational(client, hru, variable, date, dg_path, save_path):
     return True
 
 
-def main():
+def main(forecast_date=None):
     # --------------------------------------------------------------------
     # SETUP ENVIRONMENT
     # --------------------------------------------------------------------
@@ -799,6 +822,7 @@ def main():
     else:
         API_KEY = os.getenv("ieasyhydroforecast_API_KEY_GATEAWAY")
 
+    recap = use_recap_gateway()
     API_HOST = os.getenv("SAPPHIRE_DG_HOST")
 
     intermediate_data_path = os.getenv("ieasyforecast_intermediate_data_path")
@@ -819,11 +843,13 @@ def main():
 
     # Get the HRUs for the snow data
     SNOW_HRUS = os.getenv("ieasyhydroforecast_HRU_SNOW_DATA")
-    SNOW_HRUS = [str(x) for x in SNOW_HRUS.split(",")]
+    SNOW_HRUS = [x.strip() for x in SNOW_HRUS.split(",")]
 
     # Get the snow vars
     SNOW_VARS = os.getenv("ieasyhydroforecast_SNOW_VARS")
-    SNOW_VARS = [str(x) for x in SNOW_VARS.split(",")]
+    SNOW_VARS = SNOW_VARS.split(",")
+    if recap:
+        SNOW_VARS = recap_snow_variables(SNOW_VARS)
 
     logger.info("Snow data configuration:")
     logger.info("  HRUs: %s", SNOW_HRUS)
@@ -838,11 +864,18 @@ def main():
             os.makedirs(snow_var_dir, exist_ok=True)
             logger.info("  Created directory: %s", snow_var_dir)
 
-    client = snow_model.SapphireSnowModelClient(api_key=API_KEY, host=API_HOST)
-
-    today = datetime.today().strftime("%Y-%m-%d")
-    start_date = datetime.today() - timedelta(days=365)
-    start_date = start_date.strftime("%Y-%m-%d")
+    client = (
+        RecapGateway(API_KEY)
+        if recap
+        else snow_model.SapphireSnowModelClient(api_key=API_KEY, host=API_HOST)
+    )
+    logger.info("Snow gateway provider: %s", "Recap" if recap else "legacy")
+    forecast_date = forecast_date or datetime.today().date()
+    today = forecast_date.isoformat()
+    # The Recap elevation-band export is subdaily. Request the recent window
+    # for operational publication and merge it into the stored snow history.
+    start_date = (forecast_date - timedelta(days=30 if recap else 365)).isoformat()
+    options = {"forecast_date": forecast_date} if recap else {}
     logger.info("Date range: %s to %s", start_date, today)
 
     total = len(SNOW_HRUS) * len(SNOW_VARS)
@@ -864,6 +897,7 @@ def main():
                 date=start_date,
                 dg_path=OUTPUT_PATH_DG,
                 save_path=OUTPUT_PATH_SNOW,
+                **options,
             )
             if not success:
                 logger.error("Failed to get snow data for HRU %s, %s", hru, snow_var)

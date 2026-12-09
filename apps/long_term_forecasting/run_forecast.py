@@ -86,6 +86,38 @@ def _read_station_codes():
     return codes
 
 
+def _assign_uncertainty_issue_date(
+    forecast: pd.DataFrame,
+    issue_date: pd.Timestamp,
+    allowable_delay: int,
+    model_name: str,
+) -> pd.DataFrame:
+    """Adapt the uncertainty model's selected input dates to forecast issue dates."""
+    publishable = forecast[["date", "valid_from", "valid_to"]].notna().all(axis=1)
+    input_dates = pd.to_datetime(forecast["date"])
+    input_age = issue_date - input_dates.dt.normalize()
+    within_window = input_age.between(pd.Timedelta(0), pd.Timedelta(days=allowable_delay))
+    if (publishable & ~within_window).any():
+        raise ValueError(
+            f"{model_name} returned inputs outside its allowed window for {issue_date.date()}"
+        )
+
+    fallback = publishable & input_age.gt(pd.Timedelta(0))
+    if not fallback.any():
+        return forecast
+
+    fallback_dates = input_dates[fallback]
+    logger.info(
+        "%s used earlier inputs for %d forecasts issued %s (input dates %s to %s)",
+        model_name,
+        len(fallback_dates),
+        issue_date.date(),
+        fallback_dates.min().date(),
+        fallback_dates.max().date(),
+    )
+    return forecast.assign(date=input_dates.mask(fallback, issue_date))
+
+
 def _add_climatological_quantile_bounds(
     forecast: pd.DataFrame,
     temporal_data: pd.DataFrame,
@@ -321,8 +353,14 @@ def run_single_model(
             # Extend base data with snow data
             snow_HRUs = configs["path_config"].get("snow_HRUs", [])
             snow_variables = configs["path_config"].get("snow_variables", [])
+            impute_last_snow_day = (
+                os.getenv("SAPPHIRE_LT_IMPUTE_LAST_SNOW_DAY", "true").lower() == "true"
+            )
             snow_result = data_interface.extend_base_data_with_snow(
-                base_data=temporal_data, HRUs_snow=snow_HRUs, snow_variables=snow_variables
+                base_data=temporal_data,
+                HRUs_snow=snow_HRUs,
+                snow_variables=snow_variables,
+                forecast_date=today if impute_last_snow_day else None,
             )
             temporal_data = snow_result["temporal_data"]
             offset_snow = snow_result["offset_date_snow"]
@@ -369,6 +407,10 @@ def run_single_model(
 
         # Run forecast
         forecast = model_instance.predict_operational(today=today)
+        if model_type == "UncertaintyMixture" and not forecast.empty:
+            forecast = _assign_uncertainty_issue_date(
+                forecast, today, model_instance.general_config.get("allowable_delay", 3), model_name
+            )
         forecast = forecast.round(2)
 
         # where Q_model_name is Nan, set flag to 2, else 0 (0 = forecast produced, 2 = no forecast produced, missing data)

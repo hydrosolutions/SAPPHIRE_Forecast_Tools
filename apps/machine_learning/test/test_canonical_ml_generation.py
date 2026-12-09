@@ -511,6 +511,86 @@ class TestMakeMlForecastEntrypoint:
         )
 
     @pytest.mark.parametrize(
+        ("mode", "use_api", "enabled"),
+        [("PENTAD", False, True), ("DECAD", True, True), ("DECAD", True, False)],
+    )
+    def test_optional_final_weather_day_reaches_predictor(
+        self, mode, use_api, enabled, tmp_path, monkeypatch
+    ):
+        model = "TFT"
+        captured_n = []
+        # Use the real weather reader even if another test collected a stub.
+        monkeypatch.delitem(sys.modules, "forecast_library")
+        forecast_library = importlib.import_module("forecast_library")
+        monkeypatch.setattr(make_forecast, "fl", forecast_library)
+        monkeypatch.setattr(make_forecast.utils_ml_forecast, "fl", forecast_library)
+        real_prepare_forcing = make_forecast.prepare_forcing_data
+        real_fill_gaps = make_forecast.utils_ml_forecast.fill_forcing_gaps
+        _setup_scaler_fs(tmp_path, model)
+        _apply_make_forecast_patches(monkeypatch, model, mode, captured_n, tmp_path)
+        monkeypatch.setattr(make_forecast, "prepare_forcing_data", real_prepare_forcing)
+        monkeypatch.setattr(make_forecast.utils_ml_forecast, "fill_forcing_gaps", real_fill_gaps)
+        monkeypatch.setattr(
+            make_forecast.utils_ml_forecast,
+            "calculate_pet_oudin",
+            lambda frame, lat: frame["T"] + 100,
+        )
+        monkeypatch.setenv("SAPPHIRE_API_ENABLED", str(use_api).lower())
+        monkeypatch.delenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", raising=False)
+        if not enabled:
+            monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "false")
+
+        issue = pd.Timestamp("2024-12-31")
+        dates = pd.date_range(issue - pd.Timedelta(days=20), issue + pd.Timedelta(days=11))
+        weather = {
+            "P": pd.DataFrame({"code": "19999", "date": dates[:-1], "value": 2.0}),
+            "T": pd.DataFrame({"code": "19999", "date": dates, "value": 5.0}),
+        }
+        weather["T"].loc[weather["T"]["date"] == dates[-1], "value"] = 8.0
+        if use_api:
+            client = MagicMock()
+            client.readiness_check.return_value = True
+            client.read_meteo.side_effect = lambda meteo_type, **kwargs: weather[meteo_type].copy()
+            monkeypatch.setattr(make_forecast.fl, "SAPPHIRE_API_AVAILABLE", True)
+            monkeypatch.setattr(make_forecast.fl, "_get_preprocessing_client", lambda: client)
+        else:
+            forcing = tmp_path / "era5"
+            forcing.mkdir()
+            for variable, frame in weather.items():
+                frame.to_csv(forcing / f"hru001_{variable}_control_member.csv", index=False)
+
+        monkeypatch.setattr(
+            make_forecast.fl,
+            "read_daily_discharge_data",
+            lambda: pd.DataFrame(
+                {"code": "19999", "date": dates[dates <= issue], "discharge": 10.0}
+            ),
+        )
+
+        class CheckingPredictor(_make_fake_predictor_class_fixed_date(captured_n, issue.date())):
+            def predict(self, df_rivers_org, df_covariates, code, n):
+                assert df_rivers_org["date"].max() == issue
+                values = df_covariates.set_index("date")
+                if enabled:
+                    assert values.loc[dates[-1], ["P", "T", "PET"]].tolist() == [2.0, 8.0, 108.0]
+                else:
+                    assert values.index.max() == dates[-2]
+                return super().predict(df_rivers_org, df_covariates, code, n)
+
+        monkeypatch.setattr(make_forecast, "get_predictor_class", lambda model: CheckingPredictor)
+        with patch("make_forecast.datetime") as mocked_datetime:
+            mocked_datetime.datetime.now.return_value = issue.to_pydatetime()
+            make_forecast.make_ml_forecast()
+
+        assert captured_n == [11]
+        output = tmp_path / "output" / model / f"{mode.lower()}_{model}_forecast_latest.csv"
+        forecast = pd.read_csv(output, parse_dates=["date", "forecast_date"])
+        assert forecast["date"].tolist() == dates[-11:].tolist()
+        assert forecast["forecast_date"].eq(issue).all()
+        assert forecast["flag"].eq(0).all()
+        assert forecast["Q50"].eq(3.0).all()
+
+    @pytest.mark.parametrize(
         "model,mode",
         [
             ("TFT", "PENTAD"),

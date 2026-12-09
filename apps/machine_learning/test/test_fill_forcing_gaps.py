@@ -54,8 +54,7 @@ sys.path.insert(
 
 import numpy as np
 import pandas as pd
-
-from scr.utils_ml_forecast import fill_forcing_gaps  # noqa: E402
+from scr.utils_ml_forecast import _last_weather_day_rows, fill_forcing_gaps  # noqa: E402
 
 # Fixed reference date used by all tests — never use real "today"
 REF_DATE = pd.Timestamp("2024-06-15")
@@ -125,9 +124,9 @@ class TestFillForcingGaps:
             gap_limit_past=GAP_LIMIT_PAST,
         )
 
-        gap_rows = result[result["date"].isin(
-            [pd.Timestamp("2024-06-11"), pd.Timestamp("2024-06-12")]
-        )]
+        gap_rows = result[
+            result["date"].isin([pd.Timestamp("2024-06-11"), pd.Timestamp("2024-06-12")])
+        ]
         assert gap_rows["P"].isna().all(), "Both gap days should remain NaN in recent window"
         assert gap_rows["T"].isna().all()
 
@@ -151,9 +150,11 @@ class TestFillForcingGaps:
             gap_limit_past=GAP_LIMIT_PAST,
         )
 
-        gap_rows = result[result["date"].isin(
-            [pd.Timestamp("2024-05-02"), pd.Timestamp("2024-05-03"), pd.Timestamp("2024-05-04")]
-        )]
+        gap_rows = result[
+            result["date"].isin(
+                [pd.Timestamp("2024-05-02"), pd.Timestamp("2024-05-03"), pd.Timestamp("2024-05-04")]
+            )
+        ]
         assert not gap_rows["P"].isna().any(), "3-day past gap should be fully filled"
         assert not gap_rows["T"].isna().any()
         mid_row = result[result["date"] == pd.Timestamp("2024-05-03")]
@@ -177,14 +178,16 @@ class TestFillForcingGaps:
             gap_limit_past=GAP_LIMIT_PAST,
         )
 
-        gap_rows = result[result["date"].isin(
-            [
-                pd.Timestamp("2024-05-02"),
-                pd.Timestamp("2024-05-03"),
-                pd.Timestamp("2024-05-04"),
-                pd.Timestamp("2024-05-05"),
-            ]
-        )]
+        gap_rows = result[
+            result["date"].isin(
+                [
+                    pd.Timestamp("2024-05-02"),
+                    pd.Timestamp("2024-05-03"),
+                    pd.Timestamp("2024-05-04"),
+                    pd.Timestamp("2024-05-05"),
+                ]
+            )
+        ]
         assert gap_rows["P"].isna().all(), "4-day past gap must remain NaN"
         assert gap_rows["T"].isna().all()
 
@@ -306,13 +309,13 @@ class TestFillForcingGaps:
             df,
             reference_date=pd.Timestamp("2030-01-01"),
             recent_day_threshold=9999,
-            gap_limit_recent=3,   # same as gap_limit_past
+            gap_limit_recent=3,  # same as gap_limit_past
             gap_limit_past=3,
         )
 
-        gap_rows = result[result["date"].isin(
-            [pd.Timestamp("2024-05-02"), pd.Timestamp("2024-05-03")]
-        )]
+        gap_rows = result[
+            result["date"].isin([pd.Timestamp("2024-05-02"), pd.Timestamp("2024-05-03")])
+        ]
         assert not gap_rows["P"].isna().any(), (
             "2-day gap should be filled when gap_limit_recent == gap_limit_past == 3"
         )
@@ -327,3 +330,79 @@ class TestFillForcingGaps:
 import pytest
 
 pytest_approx = pytest.approx
+
+
+class TestFinalWeatherDay:
+    dates = pd.date_range("2024-02-19", periods=11, freq="D")
+
+    def weather(self, column, days, value):
+        return pd.DataFrame({"code": "A", "date": days, column: value})
+
+    @pytest.mark.parametrize("has_temperature_on_last_day", [False, True])
+    def test_imputes_only_missing_weather_on_the_final_day(self, has_temperature_on_last_day):
+        temperature = self.weather("T", self.dates[:-1], -2.0)
+        if has_temperature_on_last_day:
+            temperature = pd.concat([temperature, self.weather("T", self.dates[-1:], 8.0)])
+        precipitation = self.weather("P", self.dates[:-1], 0.0)
+        original_temperature = temperature.copy(deep=True)
+        original_precipitation = precipitation.copy(deep=True)
+
+        result = _last_weather_day_rows(temperature, precipitation, self.dates)
+
+        assert result.to_dict("records") == [
+            {
+                "code": "A",
+                "date": pd.Timestamp("2024-02-29"),
+                "P": 0.0,
+                "T": 8.0 if has_temperature_on_last_day else -2.0,
+            }
+        ]
+        pd.testing.assert_frame_equal(temperature, original_temperature)
+        pd.testing.assert_frame_equal(precipitation, original_precipitation)
+
+    @pytest.mark.parametrize(
+        "case", ["complete", "two missing", "interior gap", "later weather", "duplicate", "empty"]
+    )
+    def test_leaves_other_coverage_patterns_alone(self, case):
+        temperature = self.weather("T", self.dates[:-1], 3.0)
+        rain = self.weather("P", self.dates[:-1], 4.0)
+        if case == "complete":
+            temperature = self.weather("T", self.dates, 3.0)
+            rain = self.weather("P", self.dates, 4.0)
+        elif case == "two missing":
+            rain = rain.iloc[:-1]
+        elif case == "interior gap":
+            temperature = temperature.drop(index=2)
+        elif case == "later weather":
+            later = pd.DatetimeIndex([self.dates[-1] + pd.Timedelta(days=1)])
+            rain = pd.concat([rain, self.weather("P", later, 6.0)])
+        elif case == "duplicate":
+            rain = pd.concat([rain, rain.iloc[-1:]])
+        elif case == "empty":
+            temperature = temperature.iloc[0:0]
+            rain = rain.iloc[0:0]
+
+        assert _last_weather_day_rows(temperature, rain, self.dates).empty
+
+    def test_stations_are_evaluated_independently_with_null_tail_placeholders(self):
+        temperature = self.weather("T", self.dates, 3.0)
+        rain = self.weather("P", self.dates, 4.0)
+        temperature.loc[10, "T"] = np.nan
+        rain.loc[10, "P"] = np.inf
+        later = pd.DatetimeIndex([self.dates[-1] + pd.Timedelta(days=1)])
+        rain = pd.concat([rain, self.weather("P", later, np.nan)])
+        temperature = pd.concat([temperature, temperature.assign(code="B")])
+        rain = pd.concat([rain, rain.iloc[:-3].assign(code="B")])
+
+        result = _last_weather_day_rows(temperature, rain, self.dates)
+
+        assert result.to_dict("records") == [
+            {"code": "A", "date": self.dates[-1], "T": 3.0, "P": 4.0}
+        ]
+
+    def test_requires_a_previous_target_date(self):
+        temperature = self.weather("T", self.dates[:1], 1.0)
+        rain = self.weather("P", self.dates[:1], 3.0)
+
+        with pytest.raises(ValueError, match="requires at least two forecast dates"):
+            _last_weather_day_rows(temperature, rain, self.dates[:1])

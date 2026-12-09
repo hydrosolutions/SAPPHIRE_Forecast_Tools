@@ -23,13 +23,59 @@ forecast_dir = os.path.join(script_dir, "..", "iEasyHydroForecast")
 sys.path.append(forecast_dir)
 
 import setup_library as sl
+from forecast_day_imputation import final_forecast_day_updates
+
+# The long-term snow features can use runoff ten days after the forecast date.
+SNOW_FORECAST_LEAD_DAYS = 10
+
+
+def _merge_snow_data(
+    temporal_data: pd.DataFrame,
+    snow_data: pd.DataFrame,
+    variable: str,
+    forecast_date: pd.Timestamp | None,
+) -> pd.DataFrame:
+    primary = variable.upper()
+    if forecast_date is not None and primary in snow_data:
+        forecast_dates = pd.date_range(
+            forecast_date + pd.Timedelta(days=1), periods=SNOW_FORECAST_LEAD_DAYS, freq="D"
+        )
+        last_day = forecast_dates[-1]
+        if temporal_data["date"].eq(last_day).any():
+            band_prefix = f"{primary}_"
+            snow_columns = [primary] + [
+                col
+                for col in snow_data
+                if col.startswith(band_prefix) and col[len(band_prefix) :].isdigit()
+            ]
+            final_rows = final_forecast_day_updates(
+                snow_data, forecast_dates, value_columns=snow_columns, required_columns=[primary]
+            )
+            if not final_rows.empty:
+                replace_rows = snow_data["date"].eq(last_day) & snow_data["code"].isin(
+                    final_rows["code"]
+                )
+                other_columns = snow_data.columns.difference(final_rows.columns).tolist()
+                final_rows = final_rows.merge(
+                    snow_data.loc[replace_rows, ["date", "code", *other_columns]],
+                    on=["date", "code"],
+                    how="left",
+                )
+                snow_data = pd.concat([snow_data.loc[~replace_rows], final_rows], ignore_index=True)
+
+    snow_data = snow_data.drop_duplicates(subset=["date", "code"])
+    return temporal_data.merge(snow_data, on=["date", "code"], how="left")
 
 
 def _api_client(client_type):
     # Import lazily so CSV-only installations do not require the API client.
-    from sapphire_api_client import SapphirePreprocessingClient, SapphirePostprocessingClient
+    from sapphire_api_client import SapphirePostprocessingClient, SapphirePreprocessingClient
 
-    cls = SapphirePreprocessingClient if client_type == "preprocessing" else SapphirePostprocessingClient
+    cls = (
+        SapphirePreprocessingClient
+        if client_type == "preprocessing"
+        else SapphirePostprocessingClient
+    )
     url = os.getenv("SAPPHIRE_API_URL", "http://localhost:8000")
     logger.info(f"Long-term {client_type} reads use configured API: {url}")
     return cls(base_url=url)
@@ -60,7 +106,11 @@ class DataInterfaceDB:
         self._get_paths()
 
     def _read_input(self, read, code=None, **filters):
-        if code is not None and self.station_codes and str(code) not in {str(c) for c in self.station_codes}:
+        if (
+            code is not None
+            and self.station_codes
+            and str(code) not in {str(c) for c in self.station_codes}
+        ):
             return pd.DataFrame()
         codes = [str(code)] if code is not None else self.station_codes
         return _read_api_pages(read, codes, **filters)
@@ -83,8 +133,13 @@ class DataInterfaceDB:
         )
 
     def get_meteo_data(self, meteo_type, code=None, start_date=None, end_date=None):
-        df = self._read_input(self.client.read_meteo, code=code, meteo_type=meteo_type,
-                              start_date=start_date, end_date=end_date)
+        df = self._read_input(
+            self.client.read_meteo,
+            code=code,
+            meteo_type=meteo_type,
+            start_date=start_date,
+            end_date=end_date,
+        )
         return self._normalize_input(df, {"value": meteo_type})
 
     def get_rain(self, station: str | None = None) -> pd.DataFrame:
@@ -101,14 +156,24 @@ class DataInterfaceDB:
     # RUNOFF / DISCHARGE DATA
     # ─────────────────────────────────────────────────────────────
     def get_runoff_data(self, code=None, start_date=None, end_date=None):
-        df = self._read_input(self.client.read_runoff, code=code, horizon="day",
-                              start_date=start_date, end_date=end_date)
+        df = self._read_input(
+            self.client.read_runoff,
+            code=code,
+            horizon="day",
+            start_date=start_date,
+            end_date=end_date,
+        )
         return self._normalize_input(df, {"discharge": "discharge"})
 
     def get_snow_data(self, variable, code=None, start_date=None, end_date=None):
         variable = variable.upper()
-        df = self._read_input(self.client.read_snow, code=code, snow_type=variable,
-                              start_date=start_date, end_date=end_date)
+        df = self._read_input(
+            self.client.read_snow,
+            code=code,
+            snow_type=variable,
+            start_date=start_date,
+            end_date=end_date,
+        )
         mapping = {"value": variable, **{f"value{i}": f"{variable}_{i}" for i in range(1, 15)}}
         return self._normalize_input(df, mapping)
 
@@ -254,9 +319,14 @@ class DataInterfaceDB:
         }
 
     def extend_base_data_with_snow(
-        self, base_data: pd.DataFrame, HRUs_snow: list[str], snow_variables: list[str]
+        self,
+        base_data: pd.DataFrame,
+        HRUs_snow: list[str],
+        snow_variables: list[str],
+        *,
+        forecast_date: pd.Timestamp | None = None,
     ) -> dict[str, Any]:
-        """Extend base data with snow variables."""
+        """Extend base data with snow, optionally imputing the final operational day."""
         assert len(HRUs_snow) == len(snow_variables), "Length mismatch"
 
         temporal_data = base_data.copy()
@@ -266,8 +336,7 @@ class DataInterfaceDB:
         for HRU, variable in zip(HRUs_snow, snow_variables, strict=True):
             snow_data, max_date = self.load_snow_data(HRU=HRU, variable=variable)
             offset_snow = (today - max_date).days
-            snow_data = snow_data.drop_duplicates(subset=["date", "code"])
-            temporal_data = pd.merge(temporal_data, snow_data, on=["date", "code"], how="left")
+            temporal_data = _merge_snow_data(temporal_data, snow_data, variable, forecast_date)
 
         return {"temporal_data": temporal_data, "offset_date_snow": offset_snow}
 
@@ -471,7 +540,12 @@ class DataInterface:
         }
 
     def extend_base_data_with_snow(
-        self, base_data: pd.DataFrame, HRUs_snow: list[str], snow_variables: list[str]
+        self,
+        base_data: pd.DataFrame,
+        HRUs_snow: list[str],
+        snow_variables: list[str],
+        *,
+        forecast_date: pd.Timestamp | None = None,
     ) -> dict[str, Any]:
         assert len(HRUs_snow) == len(snow_variables), (
             "Length of HRUs_snow must match length of snow_variables"
@@ -486,10 +560,7 @@ class DataInterface:
 
                 offset_snow = (today - max_date).days
 
-                # remove duplicates based on date and code
-                snow_data = snow_data.drop_duplicates(subset=["date", "code"])
-
-                temporal_data = pd.merge(temporal_data, snow_data, on=["date", "code"], how="left")
+                temporal_data = _merge_snow_data(temporal_data, snow_data, variable, forecast_date)
         else:
             offset_snow = None
 

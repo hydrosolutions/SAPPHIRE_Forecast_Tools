@@ -64,6 +64,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "iEasyHydroForecast"))
 import forecast_library as fl
+from forecast_day_imputation import final_forecast_day_updates
 
 
 # --------------------------------------------------------------------
@@ -88,12 +89,35 @@ class LossLogger(Callback):
 # --------------------------------------------------------------------
 # Read meteo data combined (Temperature and Precipitation)
 # --------------------------------------------------------------------
+def _last_weather_day_rows(
+    temperature: pd.DataFrame,
+    precipitation: pd.DataFrame,
+    forecast_dates: pd.DatetimeIndex,
+) -> pd.DataFrame:
+    """Build replacement rows only for an incomplete final forecast day."""
+    first_day = forecast_dates.min()
+    forecast_weather = temperature.loc[temperature["date"] >= first_day].merge(
+        precipitation.loc[precipitation["date"] >= first_day],
+        on=["code", "date"],
+        how="outer",
+    )
+    weather_columns = ["T", "P"]
+    return final_forecast_day_updates(
+        forecast_weather,
+        forecast_dates,
+        value_columns=weather_columns,
+        required_columns=weather_columns,
+    )
+
+
 def read_meteo_data_combined(
     site_codes: list = None,
     start_date: str = None,
     end_date: str = None,
     csv_path_t: str = None,
     csv_path_p: str = None,
+    *,
+    forecast_dates: pd.DatetimeIndex | None = None,
 ) -> pd.DataFrame:
     """
     Read both temperature and precipitation meteo data and merge them.
@@ -115,6 +139,9 @@ def read_meteo_data_combined(
         Path to temperature CSV file (used only for CSV fallback).
     csv_path_p : str | None
         Path to precipitation CSV file (used only for CSV fallback).
+    forecast_dates : pd.DatetimeIndex | None
+        Complete set of required daily forecast targets. Supplying it enables
+        copying missing final-day weather values from the preceding day.
 
     Returns:
     --------
@@ -153,6 +180,13 @@ def read_meteo_data_combined(
     # Merge temperature and precipitation data on code and date
     # Use inner join to only keep rows where both T and P have data
     merged_data = pd.merge(t_data, p_data, on=["code", "date"], how="inner")
+    if forecast_dates is not None:
+        final_rows = _last_weather_day_rows(t_data, p_data, forecast_dates)
+        if not final_rows.empty:
+            replace_rows = merged_data["date"].eq(forecast_dates[-1]) & merged_data["code"].isin(
+                final_rows["code"]
+            )
+            merged_data = pd.concat([merged_data.loc[~replace_rows], final_rows], ignore_index=True)
 
     # Sort by code and date
     merged_data = merged_data.sort_values(by=["code", "date"])

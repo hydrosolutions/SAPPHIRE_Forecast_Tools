@@ -257,13 +257,14 @@ jobs:
 
     - name: Install dependencies with uv
       working-directory: ./apps/preprocessing_gateway
-      run: |
-        uv sync --all-extras
+      env:
+        RECAP_GITHUB_TOKEN: ${{ secrets.RECAP_GITHUB_TOKEN }}
+      run: sh ./with_recap_access.sh uv sync --locked --all-extras
 
     - name: Verify imports
       working-directory: ./apps
       run: |
-        preprocessing_gateway/.venv/bin/python -c "import pandas; import numpy; import scipy; import sklearn; import luigi; import sapphire_dg_client; print('All imports successful!')"
+        preprocessing_gateway/.venv/bin/python -c "import pandas; import numpy; import scipy; import sklearn; import luigi; import recap_client; import sapphire_dg_client; print('All imports successful!')"
 
   # Build preprocessing gateway Python 3.12 + uv image
   build_preprocessing_gateway:
@@ -282,8 +283,11 @@ jobs:
           -f ./apps/docker_base_image/Dockerfile .
 
       - name: Build Docker image
+        env:
+          RECAP_GITHUB_TOKEN: ${{ secrets.RECAP_GITHUB_TOKEN }}
         run: |
           docker build \
+          --secret id=recap_github_token,env=RECAP_GITHUB_TOKEN \
           -t "${{ env.PREPG_IMAGE_NAME }}:${{ env.IMAGE_TAG }}" \
           -f ./apps/preprocessing_gateway/Dockerfile .
 

@@ -273,7 +273,35 @@ Test files:
 ## Requirements
 
 - Access to SAPPHIRE Data Gateway (API key required)
-- `sapphire-dg-client` package (private repository - contact hydrosolutions for access)
+- `recap-dg-client` for Recap and `sapphire-dg-client` for the legacy gateway
+
+### Recap rollout
+
+Kyrgyz Hydromet (`kghm`) defaults to Recap. Set `SAPPHIRE_DG_PROVIDER=legacy`
+to select the previous provider, or `SAPPHIRE_DG_PROVIDER=recap` to select
+Recap in another deployment. Recap uses the existing gateway API key and
+geometry IDs. `SAPPHIRE_RECAP_DG_URL` defaults to
+`https://recap.ieasyhydro.org/sdk`.
+
+Preprocessing uses the issue date's 00 UTC weather cycle for both control and
+ensemble forcing. Recap publishes that cycle around 10:20 UTC. Schedule the
+gateway after publication and let the preprocessing run complete before
+launching dependent forecasts. The current cycle typically provides 10 full
+days after the issue date. The ML application handles the temporary final-day
+weather fallback.
+
+Recap publishes SWE and snow runoff (RoF). The snow stages select those
+variables from `ieasyhydroforecast_SNOW_VARS` and retain existing HS history.
+Routine ingestion reads a recent snow window and merges it with the local
+history. Maintenance republishes the merged history to repair gaps in the
+API. Use the snow reanalysis entry point for historical refreshes.
+
+The SDK revision is pinned in the gateway lockfile. GitHub Actions builds and
+dependency tests use the repository secret `RECAP_GITHUB_TOKEN`. Provision
+an approved token with read access to `hydrosolutions/recap-dg-client`. For a
+local image build, supply the same environment variable to
+`apps/run_docker_tests.sh prepgateway`. The build passes it as a BuildKit
+secret and scopes Git authentication to the SDK repository.
 - `sapphire-api-client` package (optional - required for API writes and backfill)
 - Python 3.12+ with dependencies listed in `pyproject.toml`
 

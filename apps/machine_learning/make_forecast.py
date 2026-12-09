@@ -322,6 +322,8 @@ def prepare_forecast_data(
     code: int,
     forecast_horizon: int,
     input_chunk_length: int,
+    *,
+    forecast_date: pd.Timestamp | None = None,
 ) -> (pd.DataFrame, int):
     """
     Workflow for data preparation for forecasting.
@@ -343,7 +345,9 @@ def prepare_forecast_data(
         prev_forecast = None
 
     # 1: Make time series continouus.
-    today = pd.to_datetime(datetime.datetime.now().date())
+    today = (
+        forecast_date if forecast_date is not None else pd.Timestamp(datetime.datetime.now().date())
+    )
     lockback_start = today - pd.Timedelta(days=input_chunk_length + 1)
     discharge_df = discharge_df[
         (discharge_df["date"] >= lockback_start) & (discharge_df["date"] <= today)
@@ -480,7 +484,9 @@ def prepare_static_data(path_to_static_features: str):
     return static_features
 
 
-def load_control_member_data(path_to_qmapped_era5, hru_ml_models):
+def load_control_member_data(
+    path_to_qmapped_era5, hru_ml_models, *, forecast_dates: pd.DatetimeIndex | None = None
+):
     """
     Load and prepare ERA5 meteo data (temperature and precipitation).
 
@@ -493,6 +499,8 @@ def load_control_member_data(path_to_qmapped_era5, hru_ml_models):
         Path to directory containing CSV files (used only for CSV fallback).
     hru_ml_models : str
         HRU identifier for constructing CSV filenames (used only for CSV fallback).
+    forecast_dates : pd.DatetimeIndex | None
+        Daily targets for optional final-day weather imputation.
 
     Returns:
     --------
@@ -507,6 +515,7 @@ def load_control_member_data(path_to_qmapped_era5, hru_ml_models):
     qmapped_era5 = utils_ml_forecast.read_meteo_data_combined(
         csv_path_t=path_t,
         csv_path_p=path_p,
+        forecast_dates=forecast_dates,
     )
 
     # Convert code to int (API returns strings, ML module expects integers)
@@ -520,12 +529,16 @@ def prepare_forcing_data(
     path_to_qmapped_era5: str,
     hru_ml_models: str,
     load_forcing_hindcast=False,
+    *,
+    forecast_dates: pd.DatetimeIndex | None = None,
 ):
     """Prepares the forcing data for the model.
     In this function ERA5 data gets loaded (operational file and on demand hindcast file)
     Additionally the snow data can be loaded aswell."""
 
-    qmapped_era5 = load_control_member_data(path_to_qmapped_era5, hru_ml_models)
+    qmapped_era5 = load_control_member_data(
+        path_to_qmapped_era5, hru_ml_models, forecast_dates=forecast_dates
+    )
 
     return qmapped_era5
 
@@ -589,6 +602,7 @@ def make_ml_forecast():
     print("Starting make_forecast.py")
     # Load the environment variables
     sl.load_environment()
+    forecast_date = pd.Timestamp(datetime.datetime.now().date())
 
     # --------------------------------------------------------------------
     # DEFINE WHICH MODEL TO USE
@@ -681,10 +695,19 @@ def make_ml_forecast():
     # Convert code to int (API returns strings, ML module expects integers)
     past_discharge["code"] = past_discharge["code"].astype(int)
 
+    forecast_dates = None
+    impute_last_weather_day = (
+        os.getenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true").lower() == "true"
+    )
+    if impute_last_weather_day and MODEL_TO_USE != "ARIMA":
+        forecast_dates = pd.date_range(
+            start=forecast_date + pd.Timedelta(days=1), periods=forecast_horizon, freq="D"
+        )
     qmapped_era5 = prepare_forcing_data(
         intermediate_data_path=intermediate_data_path,
         path_to_qmapped_era5=PATH_TO_QMAPPED_ERA5,
         hru_ml_models=HRU_ML_MODELS,
+        forecast_dates=forecast_dates,
     )
 
     static_features = prepare_static_data(PATH_TO_STATIC_FEATURES)
@@ -702,7 +725,7 @@ def make_ml_forecast():
     FORCING_GAP_LIMIT_PAST = int(os.getenv("ieasyhydroforecast_forcing_gap_limit_past", 3))
     qmapped_era5 = utils_ml_forecast.fill_forcing_gaps(
         qmapped_era5,
-        reference_date=pd.to_datetime(datetime.datetime.now().date()),
+        reference_date=forecast_date,
         recent_day_threshold=FORCING_GAP_RECENT_THRESHOLD,
         gap_limit_recent=FORCING_GAP_LIMIT_RECENT,
         gap_limit_past=FORCING_GAP_LIMIT_PAST,
@@ -792,9 +815,7 @@ def make_ml_forecast():
     # Load old forecast for missing-value imputation (API-first, CSV fallback)
     prefix = "pentad" if PREDICTION_MODE == "PENTAD" else "decad"
     forecast_csv_path = os.path.join(OUTPUT_PATH_DISCHARGE, f"{prefix}_{MODEL_TO_USE}_forecast.csv")
-    lookback_start = (
-        pd.to_datetime(datetime.datetime.now().date()) - pd.Timedelta(days=60)
-    ).strftime("%Y-%m-%d")
+    lookback_start = (forecast_date - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
 
     old_forecast = _read_ml_forecasts_from_api(
         model_type=MODEL_TO_USE,
@@ -847,18 +868,17 @@ def make_ml_forecast():
         input_chunk_length = predictor.get_input_chunk_length()
         logger.debug("input_chunk_length: %s", input_chunk_length)
 
-        today = pd.to_datetime(datetime.datetime.now().date())
         cov_window = qmapped_era5_code[
-            (qmapped_era5_code["date"] >= today - pd.Timedelta(days=input_chunk_length))
-            & (qmapped_era5_code["date"] <= today + pd.Timedelta(days=forecast_horizon))
+            (qmapped_era5_code["date"] >= forecast_date - pd.Timedelta(days=input_chunk_length))
+            & (qmapped_era5_code["date"] <= forecast_date + pd.Timedelta(days=forecast_horizon))
         ]
         cov_cols = [c for c in ("P", "T", "PET", "daylight_hours") if c in cov_window.columns]
         cov_nans = {c: int(cov_window[c].isna().sum()) for c in cov_cols}
         logger.info(
             "[code=%s] ERA5 covariates over model window [%s..%s]: %s (rows=%d)",
             code,
-            (today - pd.Timedelta(days=input_chunk_length)).date(),
-            (today + pd.Timedelta(days=forecast_horizon)).date(),
+            (forecast_date - pd.Timedelta(days=input_chunk_length)).date(),
+            (forecast_date + pd.Timedelta(days=forecast_horizon)).date(),
             cov_nans,
             len(cov_window),
         )
@@ -879,6 +899,7 @@ def make_ml_forecast():
             code=code,
             forecast_horizon=forecast_horizon,
             input_chunk_length=input_chunk_length,
+            forecast_date=forecast_date,
         )
 
         predictions = predictor.predict(
@@ -901,11 +922,11 @@ def make_ml_forecast():
 
         # add the code to the predictions
         predictions["code"] = code
-        predictions["forecast_date"] = pd.to_datetime(datetime.datetime.now().date())
+        predictions["forecast_date"] = forecast_date
         if flag != 2:
             predictions["date"] = pd.to_datetime(predictions["date"])
         else:
-            predictions["date"] = pd.to_datetime(datetime.datetime.now().date())
+            predictions["date"] = forecast_date
         predictions["flag"] = flag
 
         predictions["date"] = pd.to_datetime(predictions["date"])
@@ -923,7 +944,7 @@ def make_ml_forecast():
             logger.debug("Forecast for twin virtual gauge: %s", predictions)
 
             predictions["code"] = int(test_value)
-            predictions["forecast_date"] = datetime.datetime.now().date()
+            predictions["forecast_date"] = forecast_date.date()
             forecast = pd.concat([forecast, predictions], axis=0)
 
             logger.debug("Copied data and appended: %s", predictions)

@@ -31,6 +31,7 @@ import pandas as pd
 # the full power of the tools is only available with access to the data gateway.
 # pip install git+https://github.com/hydrosolutions/sapphire-dg-client.git
 import sapphire_dg_client
+from recap_gateway import RecapGateway, use_recap_gateway
 
 # Local libraries
 # Local libraries, installed with pip install -e ./iEasyHydroForecast
@@ -130,7 +131,9 @@ def main():
     end_date = os.getenv("ieasyhydroforecast_reanalysis_END_DATE")
 
     # initialize the client
-    client = sapphire_dg_client.client.SapphireDGClient(api_key=API_KEY)
+    recap = RecapGateway(API_KEY) if use_recap_gateway() else None
+    client = None if recap else sapphire_dg_client.client.SapphireDGClient(api_key=API_KEY)
+    logger.info("ERA5-Land gateway provider: %s", "Recap" if recap else "legacy")
     # get the codes for the HRU's
     control_member_hrus = [str(x) for x in CONTROL_MEMBER_HRUS.split(",")]
 
@@ -143,42 +146,22 @@ def main():
         print(f"Processing  HRU: {c_m_hru}")
         # download the control member data
         logger.info(f"Processing  HRU: {c_m_hru}")
-        # Initialize control_member_era5 to None
-        control_member_era5 = None
-
-        # Wrapped in a minimal try/except (PREPG-015): the Data Gateway
-        # client can embed the live API key in a ValueError's message
-        # (sapphire_dg_client/client_base.py:55-59). Without this, an
-        # uncaught exception here reaches Python's default traceback
-        # handler and prints the raw key on stderr. Mirrors the
-        # log-then-exit(1) convention already used above for the
-        # missing-API-key precondition, and in Quantile_Mapping_OP.py's
-        # control-member step for this same client call. The script
-        # must still fail with exit code 1 on this error, same as
-        # before. Logs the full traceback (not just str(e)) so a bug in
-        # our own code here -- a TypeError, KeyError, AttributeError --
-        # still gets a real stack, same as it would uncaught; the
-        # traceback text is redacted before logging, same as the two
-        # print(traceback.format_exc()) sites in Quantile_Mapping_OP.py.
         try:
-            control_member_era5 = client.era5_land.get_era5_land(
-                c_m_hru, date=start_date, end_date=end_date, directory=OUTPUT_PATH_DG
-            )
+            if recap:
+                transformed_data_file = recap.weather_reanalysis(c_m_hru, start_date, end_date)
+            else:
+                outpath = client.era5_land.get_era5_land(
+                    c_m_hru, date=start_date, end_date=end_date, directory=OUTPUT_PATH_DG
+                )
+                transformed_data_file = dg_utils.transform_data_file_control_member(
+                    pd.read_csv(outpath)
+                )
         except Exception:
             logger.error(
                 "Exiting the program due to error: %s",
                 dg_utils.redact_api_key(traceback.format_exc()),
             )
             sys.exit(1)
-
-        logger.debug(f"Control Member Data for HRU {c_m_hru} downloaded")
-        logger.debug(f"for start_date: {start_date}")
-        logger.debug(f"saved to directory: {OUTPUT_PATH_DG}")
-        logger.debug(f"Control Member Data Path: {control_member_era5}")
-
-        df_c_m = pd.read_csv(control_member_era5)
-        # transform the data file
-        transformed_data_file = dg_utils.transform_data_file_control_member(df_c_m)
         transformed_data_file["code"] = transformed_data_file["code"].astype(str)
 
         # get the parameters if available
