@@ -12,7 +12,7 @@ Coverage:
    - long-term horizons hide model_section and range_vis_section
    - short-term restores model_section and range_vis_section
    - reference_period_pane shown/hidden from dm._data["range_reference_period"]
-   - forecast_card visible on Forecast tab (active=1) for all horizons
+   - forecast_card visible on Forecast tab for all horizons
 3. _wire_range_slider_visibility: native/delta → hidden; manual/mixed → visible
 4. update_sidepane_card_visibility: forecast controls per-tab; Forecast tab
    retains forecast_card for month/quarter/season
@@ -260,7 +260,7 @@ def _make_wm_for_callback(
         range_vis_section=types.SimpleNamespace(visible=True),
         reference_period_pane=types.SimpleNamespace(object="", visible=False),
         horizon_info_pane=types.SimpleNamespace(object=""),
-        _dashboard_tabs=types.SimpleNamespace(active=1 if is_forecast_tab else 0),
+        _dashboard_tabs=_make_tabs("Forecast" if is_forecast_tab else "Predictors"),
         _post_load_callbacks=[],
         _metadata_horizon=initial_horizon,
         forecast_horizon=30,
@@ -390,7 +390,7 @@ class TestWireStationPeriodChangeLongTerm:
         )
 
     def test_forecast_card_visible_on_forecast_tab_longterm(self):
-        """forecast_card.visible must be True on Forecast tab (active=1) even
+        """forecast_card.visible must be True on Forecast tab even
         for long-term horizons — the card houses the Apply button."""
         fake_self = _make_wm_for_callback("pentad", is_forecast_tab=True)
         fake_self.forecast_card.visible = False
@@ -405,10 +405,9 @@ class TestWireStationPeriodChangeLongTerm:
         )
 
     def test_forecast_card_hidden_on_predictors_tab(self):
-        """forecast_card must be hidden when the active tab is Predictors (0),
+        """forecast_card must be hidden when the active tab is Predictors,
         regardless of horizon."""
         fake_self = _make_wm_for_callback("pentad", is_forecast_tab=False)
-        fake_self._dashboard_tabs.active = 0
         fake_self.forecast_card.visible = True
         dm = _make_fake_dm()
         pm = MagicMock()
@@ -521,8 +520,9 @@ class TestRangeSliderVisibilityWatcher:
 # 4. update_sidepane_card_visibility — tab callback
 # ===========================================================================
 
-def _make_tabs(active):
-    return types.SimpleNamespace(active=active)
+def _make_tabs(active_name):
+    names = ("SnowMapper", "Predictors", "Forecast", "Bulletin", "Disclaimer")
+    return pn.Tabs(*(pn.Column(name=name) for name in names), active=names.index(active_name))
 
 
 def _make_cards():
@@ -539,7 +539,7 @@ class TestUpdateSidepaneCardVisibility:
     """update_sidepane_card_visibility contract per tab."""
 
     def test_predictors_tab_hides_forecast_and_basin(self):
-        tabs = _make_tabs(0)
+        tabs = _make_tabs("Predictors")
         cards = _make_cards()
         horizon_sel = types.SimpleNamespace(value="pentad")
         event = MagicMock()
@@ -556,7 +556,7 @@ class TestUpdateSidepaneCardVisibility:
         assert cards["station_card"].visible is True
 
     def test_forecast_tab_shows_forecast_card(self):
-        tabs = _make_tabs(1)
+        tabs = _make_tabs("Forecast")
         cards = _make_cards()
         event = MagicMock()
 
@@ -573,7 +573,7 @@ class TestUpdateSidepaneCardVisibility:
     def test_forecast_tab_forecast_card_shown_for_longterm(self, horizon):
         """Forecast card must stay visible on Forecast tab for all long-term
         horizons — it contains the Apply button."""
-        tabs = _make_tabs(1)
+        tabs = _make_tabs("Forecast")
         cards = _make_cards()
         event = MagicMock()
 
@@ -588,7 +588,7 @@ class TestUpdateSidepaneCardVisibility:
         )
 
     def test_bulletin_tab_hides_station_and_forecast(self):
-        tabs = _make_tabs(2)
+        tabs = _make_tabs("Bulletin")
         cards = _make_cards()
         event = MagicMock()
 
@@ -602,9 +602,9 @@ class TestUpdateSidepaneCardVisibility:
         assert cards["forecast_card"].visible is False
         assert cards["basin_card"].visible is True
 
-    def test_other_tab_hides_all(self):
-        """Disclaimer (or any tab >= 3) must hide all sidebar cards."""
-        tabs = _make_tabs(3)
+    @pytest.mark.parametrize("tab_name", ["SnowMapper", "Disclaimer"])
+    def test_other_tab_hides_all(self, tab_name):
+        tabs = _make_tabs(tab_name)
         cards = _make_cards()
         event = MagicMock()
 
@@ -826,7 +826,7 @@ class TestNoneRangeDeltaCallbackRegression:
     aborting the callback and leaving the tabulator showing the previous station.
     Must fail on that pre-fix code path.
 
-    Parameterized over Forecast tab (active=1) and Predictors tab (active=0).
+    Parameterized over Forecast tab and Predictors tab.
     Predictors tab additionally verifies render_active_tab reaches the new
     station (label, horizon, dm code), not the stale prior one.
     """
@@ -896,7 +896,7 @@ class TestNoneRangeDeltaCallbackRegression:
 
         return _DM()
 
-    @pytest.mark.parametrize("active_tab", [1, 0], ids=["Forecast", "Predictors"])
+    @pytest.mark.parametrize("active_tab", ["Forecast", "Predictors"])
     def test_horizon_then_station_change_with_none_range_delta(self, active_tab):
         """Switching horizon pentad→month then station1(19999)→station2(19998),
         each with range_delta=None (object dtype), must populate the tabulator
@@ -916,8 +916,7 @@ class TestNoneRangeDeltaCallbackRegression:
         dm = self._make_regression_dm()
 
         # -- Real pn.widgets via _make_wm_for_callback --
-        fake_self = _make_wm_for_callback("pentad", is_forecast_tab=(active_tab == 1))
-        fake_self._dashboard_tabs.active = active_tab
+        fake_self = _make_wm_for_callback("pentad", is_forecast_tab=(active_tab == "Forecast"))
         fake_self.station_selector.options = [STATION_LABEL, station_label_2]
 
         # Seed tabulator with stale pentad content; proves it gets replaced
@@ -956,7 +955,7 @@ class TestNoneRangeDeltaCallbackRegression:
 
         # Predictors tab: stub expensive plot leaf; capture label, horizon, dm code
         predictors_calls: list = []
-        if active_tab == 0:
+        if active_tab == "Predictors":
             def _stub_predictors(viz_arg, dm_arg, wm_arg):
                 code_in_dm = (
                     dm_arg.forecasts_all["code"].iloc[0]
@@ -1018,7 +1017,7 @@ class TestNoneRangeDeltaCallbackRegression:
                 f"expected [('month','19999'),('month','19998')]; got {dm.load_calls}"
             )
 
-            if active_tab == 0:
+            if active_tab == "Predictors":
                 assert predictors_calls, (
                     "render_active_tab must have reached _render_predictors_tab"
                 )
@@ -1088,7 +1087,7 @@ class TestStationChangeWatcher:
             range_vis_section=types.SimpleNamespace(visible=True),
             reference_period_pane=types.SimpleNamespace(object="", visible=False),
             horizon_info_pane=types.SimpleNamespace(object=""),
-            _dashboard_tabs=types.SimpleNamespace(active=1),
+            _dashboard_tabs=_make_tabs("Forecast"),
             _post_load_callbacks=[],
             _metadata_horizon="month",
             forecast_horizon=30,

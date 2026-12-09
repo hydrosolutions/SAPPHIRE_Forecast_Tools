@@ -637,15 +637,15 @@ class PlotManager:
         season — long horizons drive their own summary table updates from
         widget_manager._on_change instead.
         """
-        active = dashboard_tabs.active  # 0 = Predictors, 1 = Forecast
+        active = dashboard_tabs[dashboard_tabs.active].name if dashboard_tabs.active >= 0 else None
         wm, dm, viz = self._wm, self._dm, self._cfg.viz
         is_long = wm.horizon_selector.value in ("month", "quarter", "season")
 
         # with pn.io.hold(pn.state.curdoc):
-        if active == 0 and dm.should_render_predictors(wm.station_selector.value):
+        if active == "Predictors" and dm.should_render_predictors(wm.station_selector.value):
             self._render_predictors_tab(viz, dm, wm)
         elif (
-            active == 1
+            active == "Forecast"
             and not is_long
             and dm.should_render_forecast(wm.station_selector.value)
         ):

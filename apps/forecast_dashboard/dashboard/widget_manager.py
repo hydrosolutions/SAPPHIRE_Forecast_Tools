@@ -250,11 +250,12 @@ class WidgetManager:
             # temp / snow) update on station change even under long
             # horizons. The Forecast-tab branch inside render_active_tab
             # is itself gated on `not is_long`, so this is safe.
-            pm.render_active_tab(self._dashboard_tabs)
+            tabs = self._dashboard_tabs
+            pm.render_active_tab(tabs)
             pm.set_forecast_cards_visibility(not is_long, is_month=is_month)
             # Show forecast_card on Forecast tab for all horizons;
             # model selection and range-vis radio are short-term only.
-            is_forecast_tab = self._dashboard_tabs.active == 1
+            is_forecast_tab = tabs.active >= 0 and tabs[tabs.active].name == "Forecast"
             self.forecast_card.visible = is_forecast_tab
             self.model_section.visible = not is_long
             self.range_vis_section.visible = not is_long

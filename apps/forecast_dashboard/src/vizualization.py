@@ -114,28 +114,26 @@ elif observed_runoff_palette == "black":
 
 # Update visibility of sidepane widgets
 def update_sidepane_card_visibility(tabs, horizon_card, station_card, forecast_card, basin_card, reload_card, event, horizon_selector=None):
-    active_tab = tabs.active
-    is_long = horizon_selector is not None and horizon_selector.value in ("month", "quarter", "season")
-    # Assuming tabs are ordered as ['Predictors', 'Forecast', 'Bulletin', 'Disclaimer']
-    if active_tab == 0:  # 'Predictors' tab
+    active_tab = tabs[tabs.active].name if tabs.active >= 0 else None
+    if active_tab == "Predictors":
         horizon_card.visible = True
         station_card.visible = True
         forecast_card.visible = False
         basin_card.visible = False
         reload_card.visible = True
-    elif active_tab == 1:  # 'Forecast' tab
+    elif active_tab == "Forecast":
         horizon_card.visible = True
         station_card.visible = True
         forecast_card.visible = True
         basin_card.visible = False
         reload_card.visible = True
-    elif active_tab == 2:  # 'Bulletin' tab
+    elif active_tab == "Bulletin":
         horizon_card.visible = True
         station_card.visible = False
         forecast_card.visible = False
         basin_card.visible = True
         reload_card.visible = True
-    else:  # 'Disclaimer' tab
+    else:
         horizon_card.visible = False
         station_card.visible = False
         forecast_card.visible = False
