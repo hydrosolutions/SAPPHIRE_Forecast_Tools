@@ -101,6 +101,11 @@ Key environment variables (set in the `.env` file or exported before running):
 - `SAPPHIRE_MODEL_TO_USE` — model to use (`TFT`, `TIDE`, `TSMIXER`)
 - `SAPPHIRE_PREDICTION_MODE` — `pentad` or `decad`
 - `ieasyhydroforecast_env_file_path` — path to the `.env` configuration file
+- The temporary operational ML weather fallback defaults to on. Set `SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY=false` to disable it.
+  When a station has complete precipitation and temperature through the day before the
+  final required target, the fallback copies only the final day's missing values from
+  that preceding day. A station with weather available beyond the final target is
+  ineligible.
 
 ### Running tests
 

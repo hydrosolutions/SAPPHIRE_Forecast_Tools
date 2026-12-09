@@ -29,6 +29,7 @@ import pandas as pd
 # The forecast tools can be used without access to the sapphire data gateay but
 # the full power of the tools is only available with access to the data gateway.
 # pip install git+https://github.com/hydrosolutions/sapphire-dg-client.git
+from recap_gateway import RecapGateway, recap_snow_variables, use_recap_gateway
 from sapphire_dg_client import snow_model
 
 # SAPPHIRE API client for writing processed data to the API
@@ -314,9 +315,17 @@ def get_snow_data_reanalysis(client, hru, variable, start_date, end_date, dg_pat
         logger.info("  No existing CSV, starting fresh")
 
     try:
-        outpath = client.get_snow_reanalysis(
-            hru_code=hru, date=start_date, end_date=end_date, parameter=variable, directory=dg_path
-        )
+        if isinstance(client, RecapGateway):
+            df_transformed = client.snow_reanalysis(hru, variable, start_date, end_date)
+        else:
+            outpath = client.get_snow_reanalysis(
+                hru_code=hru,
+                date=start_date,
+                end_date=end_date,
+                parameter=variable,
+                directory=dg_path,
+            )
+            df_transformed = dg_utils.transform_snow_data(pd.read_csv(outpath), variable)
     except Exception as e:
         logger.error(
             "Error getting reanalysis data from Data Gateway for HRU %s, %s: %s",
@@ -326,13 +335,6 @@ def get_snow_data_reanalysis(client, hru, variable, start_date, end_date, dg_pat
         )
         return False
 
-    try:
-        df = pd.read_csv(outpath)
-    except Exception as e:
-        logger.error("Error reading downloaded file %s: %s", outpath, e)
-        return False
-
-    df_transformed = dg_utils.transform_snow_data(df, variable)
     df_transformed["date"] = pd.to_datetime(df_transformed["date"])
     logger.info(
         "  Data Gateway returned %d rows, dates %s to %s",
@@ -405,6 +407,7 @@ def main():
     else:
         API_KEY = os.getenv("ieasyhydroforecast_API_KEY_GATEAWAY")
 
+    recap = use_recap_gateway()
     API_HOST = os.getenv("SAPPHIRE_DG_HOST")
 
     intermediate_data_path = os.getenv("ieasyforecast_intermediate_data_path")
@@ -425,11 +428,13 @@ def main():
 
     # Get the HRUs for the snow data
     SNOW_HRUS = os.getenv("ieasyhydroforecast_HRU_SNOW_DATA")
-    SNOW_HRUS = [str(x) for x in SNOW_HRUS.split(",")]
+    SNOW_HRUS = [x.strip() for x in SNOW_HRUS.split(",")]
 
     # Get the snow vars
     SNOW_VARS = os.getenv("ieasyhydroforecast_SNOW_VARS")
-    SNOW_VARS = [str(x) for x in SNOW_VARS.split(",")]
+    SNOW_VARS = SNOW_VARS.split(",")
+    if recap:
+        SNOW_VARS = recap_snow_variables(SNOW_VARS)
 
     logger.info("Snow reanalysis configuration:")
     logger.info("  HRUs: %s", SNOW_HRUS)
@@ -444,7 +449,12 @@ def main():
             os.makedirs(snow_var_dir, exist_ok=True)
             logger.info("  Created directory: %s", snow_var_dir)
 
-    client = snow_model.SapphireSnowModelClient(api_key=API_KEY, host=API_HOST)
+    client = (
+        RecapGateway(API_KEY)
+        if recap
+        else snow_model.SapphireSnowModelClient(api_key=API_KEY, host=API_HOST)
+    )
+    logger.info("Snow reanalysis gateway provider: %s", "Recap" if recap else "legacy")
 
     # today - 180 days
     start_date = "2000-01-01"
@@ -477,7 +487,7 @@ def main():
     )
 
     total = len(date_intervals) * len(SNOW_HRUS) * len(SNOW_VARS)
-    count = 0
+    count = failed = 0
     for batch_idx, (start_date, end_date) in enumerate(date_intervals, 1):
         logger.info(
             "=== Batch %d/%d: %s to %s ===", batch_idx, len(date_intervals), start_date, end_date
@@ -496,11 +506,13 @@ def main():
                     save_path=OUTPUT_PATH_SNOW,
                 )
                 if not success:
+                    failed += 1
                     logger.error("Failed to get reanalysis data for HRU %s, %s", hru, snow_var)
 
-    logger.info("Snow reanalysis processing complete (%d tasks)", total)
+    logger.info("Snow reanalysis processing complete: %d/%d succeeded", total - failed, total)
+    return int(recap and failed > 0)
 
 
 if __name__ == "__main__":
     # Run the main function
-    main()
+    sys.exit(main())

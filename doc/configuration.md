@@ -176,7 +176,9 @@ Pipeline-side variables (set in the external `<data_folder>/config/.env_develop_
 | `GOOGLE_SHEETS_CREDENTIALS_PATH` | Required-if: `GOOGLE_SHEETS_ENABLED=true` | preprocessing_runoff | Path to Google service account JSON key | — |
 | `GOOGLE_SHEETS_SITE_CODES` | Required-if: `GOOGLE_SHEETS_ENABLED=true` | preprocessing_runoff | Comma-separated manual site codes | — |
 | `ieasyhydroforecast_API_KEY_GATEAWAY` | Required-if: gateway used | preprocessing_gateway, ML, conceptual | API key for SAPPHIRE Data Gateway | — |
-| `SAPPHIRE_DG_HOST` | Required-if: gateway used | preprocessing_gateway, dashboard | Gateway base URL | — |
+| `SAPPHIRE_DG_PROVIDER` | Optional | preprocessing_gateway | `recap` or `legacy` | `recap` for `kghm`, `legacy` elsewhere |
+| `SAPPHIRE_RECAP_DG_URL` | Optional | preprocessing_gateway | HTTPS base URL of the Recap SDK endpoint | `https://recap.ieasyhydro.org/sdk` |
+| `SAPPHIRE_DG_HOST` | Required-if: legacy gateway used | preprocessing_gateway, dashboard | Legacy gateway base URL | — |
 | `SAPPHIRE_DG_API_KEY` | Required-if: gateway used | preprocessing_gateway | Gateway API key (alternative name) | — |
 | `ieasyhydroforecast_HRU_CONTROL_MEMBER` | Required-if: gateway used | preprocessing_gateway | HRU shapefile identifier for control member | — |
 | `ieasyhydroforecast_ensemble_forcing_required` | Optional | preprocessing_gateway | `true`/`false`, case-insensitive — declares that a consumer other than the conceptual model (or the conceptual model run outside Luigi) needs ensemble forcing. Ensembles are downloaded and processed when this **or** `ieasyhydroforecast_run_CM_models` is `true`; unset/anything else is off. See [Ensemble consumption gate](#ensemble-consumption-gate) below. | `false` |
@@ -194,6 +196,7 @@ Pipeline-side variables (set in the external `<data_folder>/config/.env_develop_
 | `ieasyhydroforecast_config_hydroposts_available_for_ml_forecasts` | Required-if: `run_ML_models=true` | ML | JSON listing hydroposts eligible for ML | — |
 | `ieasyhydroforecast_ml_hru_models` | Required-if: `run_ML_models=true` | ML | Mapping from model → HRU | — |
 | `ieasyhydroforecast_SNOW_VARS` | Required-if: snow data used | preprocessing_gateway, long_term | Comma-separated snow vars (e.g. `SWE,HS,RoF`) | — |
+| `SAPPHIRE_LT_IMPUTE_LAST_SNOW_DAY` | Optional | long_term | In operational forecasts, copy missing snow values on day +10 from day +9 when the preceding future days are complete and day +10 is in the model input calendar. | `true` |
 | `ieasyhydroforecast_HRU_SNOW_DATA` | Required-if: snow data used | preprocessing_gateway | HRU id for snow data | — |
 | `ieasyhydroforecast_HRU_SNOW_DATA_DASHBOARD` | Required-if: snow in dashboard | dashboard | HRU id exposed on snow visualization | — |
 | `ieasyhydroforecast_ECMWF_IFS_lead_time` | Required-if: ML used | ML | Forecast lead time in days for IFS | — |

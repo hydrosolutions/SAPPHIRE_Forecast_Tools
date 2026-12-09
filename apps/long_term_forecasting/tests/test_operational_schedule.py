@@ -37,7 +37,9 @@ def forecast_fixture(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     write_json(tmp_path / "stations.json", {"stationsID": ["synthetic"]})
 
-    def make_mode(mode, issue_day, months_by_model, dependencies=None):
+    def make_mode(
+        mode, issue_day, months_by_model, dependencies=None, *, model_type="linear_regression"
+    ):
         config = {
             "model_folder": f"models/{mode}",
             "models_to_use": {"Members": list(months_by_model)},
@@ -55,7 +57,7 @@ def forecast_fixture(tmp_path, monkeypatch):
         write_json(tmp_path / "config" / f"{mode}.json", config)
         for model, months in months_by_model.items():
             directory = tmp_path / "models" / mode / "Members" / model
-            general_config = {"model_type": "linear_regression"}
+            general_config = {"model_type": model_type}
             if months is not None:
                 general_config["forecast_months"] = months
             write_json(directory / "general_config.json", general_config)
@@ -215,3 +217,53 @@ def test_manifest_records_effective_date_and_rejects_mismatched_output(
         save.assert_not_called()
     else:
         assert save.call_args.kwargs["forecast_df"]["date"].iloc[0] == pd.Timestamp("2026-11-10")
+
+
+@pytest.mark.parametrize(
+    ("issue", "input_age", "with_manifest", "valid_from", "valid_to"),
+    [
+        ("2026-12-08", 1, True, "2026-12-01", "2026-12-31"),
+        ("2026-01-01", 2, False, "2026-01-01", "2026-01-31"),
+        ("2026-01-01", 3, False, None, None),
+        ("2026-01-01", -1, True, None, None),
+    ],
+)
+def test_uncertainty_model_publishes_on_the_issue_date_when_using_earlier_inputs(
+    forecast_fixture, tmp_path, issue, input_age, with_manifest, valid_from, valid_to
+):
+    make_mode, run_cli, _, create, save = forecast_fixture
+    issue_day = pd.Timestamp(issue)
+    make_mode(
+        "month_0", issue_day.day, {"MC_ALD": [issue_day.month]}, model_type="UncertaintyMixture"
+    )
+    model = Mock()
+    model.general_config = {"allowable_delay": 2}
+    model.predict_operational.return_value = pd.DataFrame(
+        {
+            "date": [issue_day, issue_day - pd.Timedelta(days=input_age), pd.NaT],
+            "code": [1, 2, 3],
+            "valid_from": [issue_day, issue_day, pd.NaT],
+            "valid_to": [issue_day + pd.Timedelta(days=30)] * 2 + [pd.NaT],
+            "Q_MC_ALD": [2.0, 3.0, None],
+        }
+    )
+    create.side_effect = None
+    create.return_value = model
+
+    args = ["--validation-manifest", str(tmp_path / "month_0.json")] if with_manifest else []
+    assert run_cli("month_0", issue, *args) == int(valid_from is None)
+    model.predict_operational.assert_called_once_with(today=issue_day)
+    if valid_from is None:
+        save.assert_not_called()
+        return
+
+    save.assert_called_once()
+    frame = save.call_args.kwargs["forecast_df"]
+    records = lt_utils.prepare_long_forecast_records(frame, "MC_ALD", "month", 0)
+    assert [(row["code"], row["q"], row["flag"]) for row in records] == [
+        ("1", 2.0, 0),
+        ("2", 3.0, 0),
+    ]
+    assert {(row["date"], row["valid_from"], row["valid_to"]) for row in records} == {
+        (issue, valid_from, valid_to)
+    }

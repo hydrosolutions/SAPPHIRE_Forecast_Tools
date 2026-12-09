@@ -26,7 +26,8 @@ COPY apps/preprocessing_gateway /app/apps/preprocessing_gateway
 # This creates a virtual environment and installs from uv.lock for reproducibility
 WORKDIR /app/apps/preprocessing_gateway
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    --mount=type=secret,id=recap_github_token,env=RECAP_GITHUB_TOKEN \
+    sh ./with_recap_access.sh uv sync --frozen --no-dev
 
 # Run the application using uv run (activates the virtual environment automatically)
 # Runs three scripts: quantile mapping, ERA5 extension, and snow data processing.

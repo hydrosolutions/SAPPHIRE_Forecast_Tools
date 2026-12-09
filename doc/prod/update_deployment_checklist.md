@@ -695,6 +695,18 @@ behind the code — for example, the snow-stat write path requires migration
 
 Update the cron schedule for automated forecast runs.
 
+> **Kyrgyz deployments using Recap.** Adjust the example times below for the
+> Recap 00 UTC cycle, which typically becomes available around 10:20 UTC.
+> Schedule gateway preprocessing after publication, then leave time for it
+> to finish before short- and long-term forecasts start. Run gateway
+> maintenance to republish the retained snow history before the monthly
+> smoke test. Check the latest runoff date and verify the published issue
+> date for each scheduled model. Keep maintenance outside the forecast
+> window. Confirm the server's cron timezone when
+> converting the schedule. To roll back the source, set
+> `SAPPHIRE_DG_PROVIDER=legacy` in the deployment environment and rerun
+> gateway preprocessing to republish the legacy forcing.
+
 > **This is where cron comes back up** after the §2.1 pause — installing the
 > canonical block below re-enables the schedule. If you paused with `crontab -r`,
 > the diff step will show an empty current crontab; that is expected, so install

@@ -84,7 +84,7 @@ TARGETS=(
     "base|mabesa/sapphire-pythonbaseimage|apps/docker_base_image/Dockerfile||"
     "pipeline|mabesa/sapphire-pipeline|apps/pipeline/Dockerfile|import luigi; import docker; import yaml; import requests; import tenacity|apps/pipeline/"
     "preprunoff|mabesa/sapphire-preprunoff|apps/preprocessing_runoff/Dockerfile|import preprocessing_runoff|"
-    "prepgateway|mabesa/sapphire-prepgateway|apps/preprocessing_gateway/Dockerfile|import pandas; import numpy; import scipy; import sklearn; import luigi; import sapphire_dg_client|"
+    "prepgateway|mabesa/sapphire-prepgateway|apps/preprocessing_gateway/Dockerfile|import pandas; import numpy; import scipy; import sklearn; import luigi; import recap_client; import sapphire_dg_client|"
     "linreg|mabesa/sapphire-linreg|apps/linear_regression/Dockerfile|import pandas; import numpy; import docker; from ieasyhydro_sdk.sdk import IEasyHydroSDK|"
     "ml|mabesa/sapphire-ml|apps/machine_learning/Dockerfile|import torch; import darts; import pytorch_lightning; import pandas; import numpy|"
     "ltforecast|mabesa/sapphire-lt-forecasting|apps/long_term_forecasting/Dockerfile|import torch; import catboost; import lightgbm; import xgboost; import sapphire_api_client; from ieasyhydro_sdk.sdk import IEasyHydroSDK; import pandas; import numpy||"
@@ -201,9 +201,15 @@ build_image() {
             "${BASE_IMAGE}:latest=docker-image://${BASE_IMAGE}:${IMAGE_TAG}")
     fi
 
+    local secret_flag=()
+    if [ "$key" = "prepgateway" ] && [ -n "${RECAP_GITHUB_TOKEN:-}" ]; then
+        secret_flag=(--secret id=recap_github_token,env=RECAP_GITHUB_TOKEN)
+    fi
+
     if DOCKER_BUILDKIT=1 docker build \
         "${build_ctx_flag[@]}" \
         "${platform_flag[@]}" \
+        "${secret_flag[@]}" \
         -t "${image}:${IMAGE_TAG}" \
         -f "${dockerfile}" . \
         >"$build_log" 2>&1; then

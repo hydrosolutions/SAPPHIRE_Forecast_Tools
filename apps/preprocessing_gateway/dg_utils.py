@@ -442,6 +442,11 @@ def transform_snow_data(df, var_name):
 
     df["date"] = pd.to_datetime(df["date"], dayfirst=True)
 
+    return reshape_snow_data(df, var_name)
+
+
+def reshape_snow_data(df: pd.DataFrame, var_name: str) -> pd.DataFrame:
+    """Separate basin values and elevation-band columns from daily snow."""
     code_dict = {}
 
     for col in df.columns:

@@ -40,6 +40,7 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 include = [
     "__init__.py",
+    "forecast_day_imputation.py",
     "forecast_library.py",
     "long_term_horizon_resolver.py",
     "probabilistic_metrics.py",

@@ -549,8 +549,9 @@ class PreprocessingGatewayQuantileMapping(DockerTaskBase):
         # Define environment variables
         environment = [
             f"ieasyhydroforecast_env_file_path={env_file_path}",
-            "SAPPHIRE_DG_HOST=" + SAPPHIRE_DG_HOST,
         ]
+        if SAPPHIRE_DG_HOST:
+            environment.append(f"SAPPHIRE_DG_HOST={SAPPHIRE_DG_HOST}")
 
         # Execute with retries using the base class method
         status, details = self.execute_with_retries(

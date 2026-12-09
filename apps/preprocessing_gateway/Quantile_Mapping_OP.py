@@ -80,6 +80,7 @@ import requests
 # the full power of the tools is only available with access to the data gateway.
 # pip install git+https://github.com/hydrosolutions/sapphire-dg-client.git
 import sapphire_dg_client
+from recap_gateway import RecapForcingError, RecapGateway, use_recap_gateway
 
 # SAPPHIRE API client for writing processed data to the API
 # Optional - if not installed, API writing is skipped
@@ -338,6 +339,8 @@ def _write_meteo_to_api(
     meteo_type: str,
     hru_code: str,
     mode: str | None = None,
+    *,
+    recap_issue_date=None,
 ) -> bool:
     """
     Write meteorological data to SAPPHIRE preprocessing API.
@@ -399,7 +402,11 @@ def _write_meteo_to_api(
         hru_code,
     )
 
-    today = pd.Timestamp.today().normalize()
+    today = (
+        pd.Timestamp(recap_issue_date).normalize()
+        if recap_issue_date
+        else pd.Timestamp.today().normalize()
+    )
     yesterday = today - pd.Timedelta(days=1)
     if sync_mode == "operational":
         data_to_write = data[data["date"] >= yesterday]
@@ -456,6 +463,9 @@ def _write_meteo_to_api(
         }
         records.append(record)
 
+    if recap_issue_date:
+        records.extend(_stale_meteo_tail(client, data, meteo_type, today))
+
     # Write to API
     if records:
         count = client.write_meteo(records)
@@ -469,6 +479,48 @@ def _write_meteo_to_api(
     else:
         logger.info(f"No meteo records to write to API ({meteo_type}, HRU {hru_code})")
         return False
+
+
+def _stale_meteo_tail(client, data, meteo_type, issue_date):
+    """Represent superseded weather forecast days as missing for the active basins."""
+    last_day = data.date.max()
+    day_limit = int(os.getenv("ieasyhydroforecast_ECMWF_IFS_lead_time", "15"))
+    end_date = issue_date + pd.Timedelta(days=day_limit)
+    if last_day >= end_date:
+        return []
+
+    # The meteo API keys forecasts by target date. Older rows beyond the
+    # current export would otherwise look like part of the current run.
+    first_day = max(last_day, issue_date) + pd.Timedelta(days=1)
+    records = []
+    page_size = 1000
+    codes = set(data.code.astype(str))
+    skip = 0
+    while True:
+        page = client.read_meteo(
+            meteo_type=meteo_type,
+            start_date=first_day.date().isoformat(),
+            end_date=end_date.date().isoformat(),
+            skip=skip,
+            limit=page_size,
+        )
+        if not page.empty:
+            stale = page.loc[page.code.astype(str).isin(codes) & page.value.notna()]
+            for row in stale.itertuples(index=False):
+                target = pd.Timestamp(row.date)
+                records.append(
+                    {
+                        "meteo_type": meteo_type,
+                        "code": str(row.code),
+                        "date": target.date().isoformat(),
+                        "value": None,
+                        "norm": float(row.norm) if pd.notna(row.norm) else None,
+                        "day_of_year": target.dayofyear,
+                    }
+                )
+        if len(page) < page_size:
+            return records
+        skip += len(page)
 
 
 def _check_meteo_consistency(csv_data: pd.DataFrame, meteo_type: str, hru_code: str) -> bool:
@@ -734,7 +786,7 @@ def _parse_ensemble_hru_list(raw_value: str | None) -> list[str]:
 # --------------------------------------------------------------------
 # MAIN
 # --------------------------------------------------------------------
-def main():
+def main(forecast_date=None):
     # --------------------------------------------------------------------
     # SETUP ENVIRONMENT
     # --------------------------------------------------------------------
@@ -827,20 +879,16 @@ def main():
     logger.info("  Ensemble HRUs: %s", ENSEMBLE_HRUS_RAW)
     logger.info("  Quantile mapping: %s", perform_qmapping)
 
-    # Initialize the client
-    client = sapphire_dg_client.client.SapphireDGClient(api_key=API_KEY)
-    # Get the codes for the HRU's
-    control_member_hrus = [str(x) for x in CONTROL_MEMBER_HRUS.split(",")]
-    # ieasyhydroforecast_HRU_ENSEMBLE is only parsed lazily, inside the
-    # ensemble consumption gate ahead of the "ENSEMBLE MAPPING" section
-    # below — parsing it here unconditionally is what used to raise
-    # AttributeError on a deployment that never sets it.
-
-    today = datetime.today().strftime("%Y-%m-%d")
-    start_date = datetime.today() - timedelta(days=365)
-    start_date = start_date.strftime("%Y-%m-%d")
-    yesterday = datetime.today() - timedelta(days=1)
-    yesterday = yesterday.strftime("%Y-%m-%d")
+    recap = RecapGateway(API_KEY) if use_recap_gateway() else None
+    client = None if recap else sapphire_dg_client.client.SapphireDGClient(api_key=API_KEY)
+    logger.info("Weather gateway provider: %s", "Recap" if recap else "legacy")
+    control_member_hrus = [hru.strip() for hru in CONTROL_MEMBER_HRUS.split(",")]
+    forecast_date = forecast_date or datetime.today().date()
+    spinup_start = forecast_date - timedelta(days=365)
+    today = forecast_date.isoformat()
+    start_date = spinup_start.isoformat()
+    yesterday = (forecast_date - timedelta(days=1)).isoformat()
+    recap_control_last_day = None
 
     logger.info("Date range: %s to %s (yesterday: %s)", start_date, today, yesterday)
 
@@ -873,53 +921,73 @@ def main():
             "--- [%d/%d] Control member HRU %s ---", cm_idx, len(control_member_hrus), c_m_hru
         )
         print(f"Processing control member: HRU {c_m_hru}")
-        # Initialize control_member_era5 to None
-        control_member_era5 = None
-        try:
-            control_member_era5 = _call_with_transport_retry(
-                lambda c_m_hru=c_m_hru: client.operational.get_control_spinup_and_forecast(
-                    hru_code=c_m_hru, date=start_date, directory=OUTPUT_PATH_DG
-                ),
-                context=f"control member HRU {c_m_hru}",
-            )
-
-        except Exception as e:
-            if "Operational data for HRU" in str(e):
-                logger.error(f"Exiting the program due to error: {dg_utils.redact_api_key(str(e))}")
-                sys.exit(1)
-            else:
-                # Narrowed 2026-08-20 (PREPG-010): previously this branch
-                # had no else and no re-raise, so a non-matching
-                # exception (e.g. an exhausted transport retry) was
-                # silently discarded here and later misreported by the
-                # "not available" check below as missing data rather
-                # than a transport fault.
-                # Log the exception CLASS only, not its message: the DG
-                # client can embed the live API key in a ValueError's
-                # text (sapphire_dg_client/client_base.py:55-60), and
-                # this branch is reached by exactly the non-"Operational
-                # data for HRU" messages that would otherwise write it
-                # to the log. Safe to include the message text once
-                # PREPG-015 lands a redaction helper.
-                logger.error(
-                    f"Control member download failed for HRU {c_m_hru} due to {type(e).__name__}"
+        if recap:
+            try:
+                transformed_data_file = recap.operational_weather(
+                    c_m_hru, spinup_start, forecast_date
                 )
+            except RecapForcingError as exc:
+                logger.error("Control member download failed for HRU %s: %s", c_m_hru, exc)
+                sys.exit(1)
+            last_day = transformed_data_file.groupby("code").date.max().min().date()
+            transformed_data_file = transformed_data_file.loc[
+                transformed_data_file.date.le(pd.Timestamp(last_day))
+            ]
+            recap_control_last_day = (
+                last_day
+                if recap_control_last_day is None
+                else min(recap_control_last_day, last_day)
+            )
+        else:
+            # Initialize control_member_era5 to None
+            control_member_era5 = None
+            try:
+                control_member_era5 = _call_with_transport_retry(
+                    lambda c_m_hru=c_m_hru: client.operational.get_control_spinup_and_forecast(
+                        hru_code=c_m_hru, date=start_date, directory=OUTPUT_PATH_DG
+                    ),
+                    context=f"control member HRU {c_m_hru}",
+                )
+
+            except Exception as e:
+                if "Operational data for HRU" in str(e):
+                    logger.error(
+                        f"Exiting the program due to error: {dg_utils.redact_api_key(str(e))}"
+                    )
+                    sys.exit(1)
+                else:
+                    # Narrowed 2026-08-20 (PREPG-010): previously this branch
+                    # had no else and no re-raise, so a non-matching
+                    # exception (e.g. an exhausted transport retry) was
+                    # silently discarded here and later misreported by the
+                    # "not available" check below as missing data rather
+                    # than a transport fault.
+                    # Log the exception CLASS only, not its message: the DG
+                    # client can embed the live API key in a ValueError's
+                    # text (sapphire_dg_client/client_base.py:55-60), and
+                    # this branch is reached by exactly the non-"Operational
+                    # data for HRU" messages that would otherwise write it
+                    # to the log. Safe to include the message text once
+                    # PREPG-015 lands a redaction helper.
+                    logger.error(
+                        f"Control member download failed for HRU {c_m_hru} due to {type(e).__name__}"
+                    )
+                    sys.exit(1)
+
+            # If control_member_era5 is empty, raise an error
+            if not control_member_era5:
+                logger.error(f"Control Member Data for HRU {c_m_hru} not available.")
                 sys.exit(1)
 
-        # If control_member_era5 is empty, raise an error
-        if not control_member_era5:
-            logger.error(f"Control Member Data for HRU {c_m_hru} not available.")
-            sys.exit(1)
+            logger.debug(f"Control Member Data for HRU {c_m_hru} downloaded")
+            logger.debug(f"for start_date: {start_date}")
+            logger.debug(f"saved to directory: {OUTPUT_PATH_DG}")
+            logger.debug(f"Control Member Data Path: {control_member_era5}")
 
-        logger.debug(f"Control Member Data for HRU {c_m_hru} downloaded")
-        logger.debug(f"for start_date: {start_date}")
-        logger.debug(f"saved to directory: {OUTPUT_PATH_DG}")
-        logger.debug(f"Control Member Data Path: {control_member_era5}")
+            df_c_m = pd.read_csv(control_member_era5)
 
-        df_c_m = pd.read_csv(control_member_era5)
-
-        # transform the data file
-        transformed_data_file = dg_utils.transform_data_file_control_member(df_c_m)
+            # transform the data file
+            transformed_data_file = dg_utils.transform_data_file_control_member(df_c_m)
         transformed_data_file["code"] = transformed_data_file["code"].astype(str)
 
         # get the parameters if available
@@ -957,24 +1025,27 @@ def main():
         P_data.to_csv(os.path.join(OUTPUT_PATH_CM, f"{c_m_hru}_P_control_member.csv"), index=False)
         T_data.to_csv(os.path.join(OUTPUT_PATH_CM, f"{c_m_hru}_T_control_member.csv"), index=False)
 
-        # Write meteo data to SAPPHIRE API (operational mode - latest date only)
-        try:
-            written = _write_meteo_to_api(P_data, "P", c_m_hru)
-            # Run consistency check only if data was actually written
-            if written:
-                _check_meteo_consistency(P_data, "P", c_m_hru)
-        except Exception as e:
-            logger.error(f"Failed to write P data to SAPPHIRE API for HRU {c_m_hru}: {e}")
-            # Don't fail the entire process - CSV was already written
-
-        try:
-            written = _write_meteo_to_api(T_data, "T", c_m_hru)
-            # Run consistency check only if data was actually written
-            if written:
-                _check_meteo_consistency(T_data, "T", c_m_hru)
-        except Exception as e:
-            logger.error(f"Failed to write T data to SAPPHIRE API for HRU {c_m_hru}: {e}")
-            # Don't fail the entire process - CSV was already written
+        options = {"recap_issue_date": forecast_date} if recap else {}
+        expect_publication = bool(recap) and _env_flag_is_true(
+            os.getenv("SAPPHIRE_API_ENABLED", "true")
+        )
+        for variable, data in (("P", P_data), ("T", T_data)):
+            try:
+                written = _write_meteo_to_api(data, variable, c_m_hru, **options)
+                if written:
+                    _check_meteo_consistency(data, variable, c_m_hru)
+                elif expect_publication:
+                    logger.error("Recap published no %s forcing for HRU %s", variable, c_m_hru)
+                    sys.exit(1)
+            except Exception as e:
+                logger.error(
+                    "Failed to publish %s forcing for HRU %s: %s",
+                    variable,
+                    c_m_hru,
+                    dg_utils.redact_api_key(str(e)),
+                )
+                if expect_publication:
+                    sys.exit(1)
 
         # clear memory
         del transformed_data_file
@@ -1076,77 +1147,93 @@ def main():
             print(f"Processing HRU Ensemble: {code_ens} (gateway code)")
             print(f"Storing files downloaded to {OUTPUT_PATH_DG}")
             try:
-                # download the ensemble forecast
-                try:
-                    files_downloaded = []
-                    for model in range(1, 51):
-                        files = _call_with_transport_retry(
-                            lambda model=model,
-                            code_ens=code_ens: client.ecmwf_ens.get_ensemble_forecast(
-                                hru_code=code_ens,
-                                date=today,
-                                models=[str(model)],
-                                directory=OUTPUT_PATH_DG,
-                            ),
-                            context=f"HRU {code_ens} model {model} date {today}",
-                        )
-                        files_downloaded.append(files)
-                    # Unnest the list of lists
-                    files_downloaded = [item for sublist in files_downloaded for item in sublist]
-                    # May cause timeout errors from gateway server side. Better to download one by one.
-                    # files_downloaded = client.ecmwf_ens.get_ensemble_forecast(
-                    #    hru_code=code_ens,
-                    #    date=today,
-                    #    models=["pf"],
-                    #    directory=OUTPUT_PATH_DG
-                    # )
-                except ValueError as e:
-                    if "Couldn't find any files for the given HRU code, date and models!" in str(e):
-                        print(f"No data for {today}, trying {yesterday}")
-                        try:
-                            files_downloaded = []
-                            for model in range(1, 51):
-                                files = _call_with_transport_retry(
-                                    lambda model=model,
-                                    code_ens=code_ens: client.ecmwf_ens.get_ensemble_forecast(
-                                        hru_code=code_ens,
-                                        date=yesterday,
-                                        models=[str(model)],
-                                        directory=OUTPUT_PATH_DG,
-                                    ),
-                                    context=f"HRU {code_ens} model {model} date {yesterday}",
+                if recap:
+                    combined_ensemble_forecast = recap.ensemble_weather(
+                        code_ens, forecast_date, recap_control_last_day
+                    )
+                    missing_vars = set()
+                else:
+                    # download the ensemble forecast
+                    try:
+                        files_downloaded = []
+                        for model in range(1, 51):
+                            files = _call_with_transport_retry(
+                                lambda model=model,
+                                code_ens=code_ens: client.ecmwf_ens.get_ensemble_forecast(
+                                    hru_code=code_ens,
+                                    date=today,
+                                    models=[str(model)],
+                                    directory=OUTPUT_PATH_DG,
+                                ),
+                                context=f"HRU {code_ens} model {model} date {today}",
+                            )
+                            files_downloaded.append(files)
+                        # Unnest the list of lists
+                        files_downloaded = [
+                            item for sublist in files_downloaded for item in sublist
+                        ]
+                        # May cause timeout errors from gateway server side. Better to download one by one.
+                        # files_downloaded = client.ecmwf_ens.get_ensemble_forecast(
+                        #    hru_code=code_ens,
+                        #    date=today,
+                        #    models=["pf"],
+                        #    directory=OUTPUT_PATH_DG
+                        # )
+                    except ValueError as e:
+                        if (
+                            "Couldn't find any files for the given HRU code, date and models!"
+                            in str(e)
+                        ):
+                            print(f"No data for {today}, trying {yesterday}")
+                            try:
+                                files_downloaded = []
+                                for model in range(1, 51):
+                                    files = _call_with_transport_retry(
+                                        lambda model=model,
+                                        code_ens=code_ens: client.ecmwf_ens.get_ensemble_forecast(
+                                            hru_code=code_ens,
+                                            date=yesterday,
+                                            models=[str(model)],
+                                            directory=OUTPUT_PATH_DG,
+                                        ),
+                                        context=f"HRU {code_ens} model {model} date {yesterday}",
+                                    )
+                                    files_downloaded.append(files)
+                                # Unnest the list of lists
+                                files_downloaded = [
+                                    item for sublist in files_downloaded for item in sublist
+                                ]
+                                # Attempt to download the ensemble forecast for yesterday
+                                # files_downloaded = client.ecmwf_ens.get_ensemble_forecast(
+                                #    hru_code=code_ens,
+                                #    date=yesterday,
+                                #    models=["pf"],
+                                #    directory=OUTPUT_PATH_DG
+                                # )
+                            except ValueError as e2:
+                                print(
+                                    f"Error for date {yesterday}: {dg_utils.redact_api_key(str(e2))}"
                                 )
-                                files_downloaded.append(files)
-                            # Unnest the list of lists
-                            files_downloaded = [
-                                item for sublist in files_downloaded for item in sublist
-                            ]
-                            # Attempt to download the ensemble forecast for yesterday
-                            # files_downloaded = client.ecmwf_ens.get_ensemble_forecast(
-                            #    hru_code=code_ens,
-                            #    date=yesterday,
-                            #    models=["pf"],
-                            #    directory=OUTPUT_PATH_DG
-                            # )
-                        except ValueError as e2:
-                            print(f"Error for date {yesterday}: {dg_utils.redact_api_key(str(e2))}")
+                                print(dg_utils.redact_api_key(traceback.format_exc()))
+                                # PREPG-023 C2: this used to sys.exit(1) here,
+                                # aborting every remaining HRU. Re-raise so the
+                                # per-HRU handler below records the failure and
+                                # the loop continues with the next HRU.
+                                raise
+                        else:
+                            # If it's a different error, record it and move on
+                            # to the next HRU (PREPG-023 C2) instead of
+                            # aborting the whole module.
+                            print(
+                                f"Unexpected error for date {today}: {dg_utils.redact_api_key(str(e))}"
+                            )
                             print(dg_utils.redact_api_key(traceback.format_exc()))
-                            # PREPG-023 C2: this used to sys.exit(1) here,
-                            # aborting every remaining HRU. Re-raise so the
-                            # per-HRU handler below records the failure and
-                            # the loop continues with the next HRU.
                             raise
-                    else:
-                        # If it's a different error, record it and move on
-                        # to the next HRU (PREPG-023 C2) instead of
-                        # aborting the whole module.
-                        print(
-                            f"Unexpected error for date {today}: {dg_utils.redact_api_key(str(e))}"
-                        )
-                        print(dg_utils.redact_api_key(traceback.format_exc()))
-                        raise
 
-                # print(f"Files downloaded: {files_downloaded}")
+                    # print(f"Files downloaded: {files_downloaded}")
+                    combined_ensemble_forecast, missing_vars = merge_ensemble_forecast(
+                        files_downloaded
+                    )
 
                 # A renaming of shapefiles sometimes is required in the data gateway.
                 # The user can define name twins for the shapefiles in the data gateway
@@ -1162,8 +1249,6 @@ def main():
                     code_ens = mapping[code_ens]
                     logger.debug(f"Old code: {code_ens_data_gateway}, new code: {code_ens}")
 
-                # merge the ensemble forecast
-                combined_ensemble_forecast, missing_vars = merge_ensemble_forecast(files_downloaded)
                 if combined_ensemble_forecast is None:
                     # PREPG-023 C2: a missing variable fails only this
                     # HRU -- record it and move to the next one instead

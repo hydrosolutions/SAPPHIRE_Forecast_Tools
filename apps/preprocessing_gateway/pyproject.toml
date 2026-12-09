@@ -26,7 +26,8 @@ dependencies = [
     # exception classes; declared directly rather than relying on it
     # arriving transitively via sapphire-dg-client)
     "requests>=2.32.0",
-    # SAPPHIRE Data Gateway client (private repo - requires access)
+    "recap-dg-client @ git+https://github.com/hydrosolutions/recap-dg-client.git@6bcc6d949a33ddda042f844d36bc2710620a9ccb",
+    # Legacy gateway during the staged cutover and for rollback
     "sapphire-dg-client @ git+https://github.com/hydrosolutions/sapphire-dg-client.git@main",
     # SAPPHIRE API client (for writing to preprocessing service)
     "sapphire-api-client @ git+https://github.com/hydrosolutions/sapphire-api-client.git@4fd543e852f1eb0c834d8ab649a849a0a56d4e9b",
@@ -53,6 +54,8 @@ dev = [
 # Security floors for transitive networking dependencies.
 constraint-dependencies = [
     "certifi>=2026.10.18",
+    # PyArrow 26 requires NumPy 2 at import time. This module also supports NumPy 1.26.
+    "pyarrow<26",
     "urllib3>=2.8.0",
     "tornado>=6.6.1",
 ]
