@@ -39,7 +39,7 @@ dev = [
 # Security floors for transitive networking dependencies.
 constraint-dependencies = [
     "fsspec>=2026.6.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.3",
     "setuptools>=84.1.0",
     "certifi>=2026.10.18",
     "urllib3>=2.8.0",

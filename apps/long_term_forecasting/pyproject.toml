@@ -59,7 +59,7 @@ dev = [
 # Security floors for transitive dependencies.
 constraint-dependencies = [
     "fsspec>=2026.6.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.3",
     "setuptools>=84.1.0",
     "Mako>=1.4.2",
     "pillow>=13.0.0",
