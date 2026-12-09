@@ -559,3 +559,6 @@ msgstr "Выбрать диапазон прогноза периода (для 
 
 msgid "Note: daily forecasts retain native model bounds."
 msgstr "Примечание: суточные прогнозы сохраняют собственные границы модели."
+
+msgid "Open SnowMapper in a new tab"
+msgstr "Открыть SnowMapper в новой вкладке"

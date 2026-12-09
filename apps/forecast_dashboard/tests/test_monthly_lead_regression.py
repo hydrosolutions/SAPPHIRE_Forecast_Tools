@@ -618,7 +618,12 @@ class TestOnChangeStaleMetadataGuard:
             range_vis_section=types.SimpleNamespace(visible=True),
             reference_period_pane=types.SimpleNamespace(object="", visible=False),
             horizon_info_pane=types.SimpleNamespace(object=""),
-            _dashboard_tabs=types.SimpleNamespace(active=1),
+            _dashboard_tabs=pn.Tabs(
+                pn.Column(name="SnowMapper"),
+                pn.Column(name="Predictors"),
+                pn.Column(name="Forecast"),
+                active=2,
+            ),
             _post_load_callbacks=[],
             # Stale metadata left over from the PREVIOUS (initial_horizon) selection.
             _metadata_horizon=initial_horizon,

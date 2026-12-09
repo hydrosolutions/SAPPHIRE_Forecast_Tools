@@ -1,10 +1,13 @@
 # functions to create the layout of the dashboard
 import datetime as dt
 import os
+from html import escape
 
 import panel as pn
 
 from .vizualization import update_sidepane_card_visibility
+
+SNOWMAPPER_URL = "https://snowmapper.ch/ca-forecast/"
 
 # region Widget update functions
 
@@ -124,6 +127,21 @@ def _create_snow_card(_, snow_plot_panes):
     )
 
 
+def _create_snowmapper_pane(_):
+    open_label = escape(_("Open SnowMapper in a new tab"))
+    return pn.pane.HTML(
+        f'<p><a href="{SNOWMAPPER_URL}" target="_blank" rel="noopener noreferrer">'
+        f'{open_label}</a></p>'
+        f'<iframe title="SnowMapper Central Asia" src="{SNOWMAPPER_URL}" '
+        'referrerpolicy="no-referrer" '
+        'sandbox="allow-scripts allow-same-origin allow-downloads allow-popups '
+        'allow-popups-to-escape-sandbox" '
+        'style="display: block; width: 100%; height: max(600px, 75vh); border: 0;">'
+        '</iframe>',
+        sizing_mode="stretch_width",
+    )
+
+
 def define_tabs(
     _,
     predictors_warning,
@@ -165,6 +183,7 @@ def define_tabs(
                     pn.Row(pn.Card(rainfall_plot, title=_("Precipitation"))),
                     pn.Row(pn.Card(temperature_plot, title=_("Temperature"))),
                     pn.Row(_create_snow_card(_, daily_snow_plot)),
+                    name="Predictors",
                 ),
             ),
             (
@@ -191,6 +210,7 @@ def define_tabs(
                     #         pn.Card(pentad_effectiveness, title=_("Effectiveness of the methods"))),
                     #     pn.Row(
                     #         pn.Card(pentad_skill, title=_("Forecast accuracy")))
+                    name="Forecast",
                 ),
             ),
             (_("Disclaimer"), disclaimer),
@@ -225,6 +245,7 @@ def define_tabs(
                         _create_snow_card(_, daily_snow_plot),
                         sizing_mode="stretch_both",
                     ),
+                    name="Predictors",
                 ),
             ),
             (
@@ -287,6 +308,7 @@ def define_tabs(
                         collapsible=True,
                         # sizing_mode='stretch_width',
                     ),
+                    name="Forecast",
                 ),
             ),  # end of Forecast tab
             (
@@ -308,6 +330,7 @@ def define_tabs(
                         sizing_mode="stretch_width",
                         collapsed=True,
                     ),
+                    name="Bulletin",
                 ),
             ),
             (_("Disclaimer"), disclaimer),
@@ -390,6 +413,7 @@ def define_tabs_2(_, wm, pm, cfg, disclaimer):
         visible=False,
     )
     tabs = pn.Tabs(
+        ("SnowMapper", _create_snowmapper_pane(_)),
         (
             _("Predictors"),
             pn.Column(
@@ -417,6 +441,7 @@ def define_tabs_2(_, wm, pm, cfg, disclaimer):
                     sizing_mode="stretch_both",
                     visible=cfg.display_snow_data,
                 ),
+                name="Predictors",
             ),
         ),
         (
@@ -430,6 +455,7 @@ def define_tabs_2(_, wm, pm, cfg, disclaimer):
                 pm.hydrograph_card,
                 pm.skill_metrics_card,
                 pm.skill_table_card,
+                name="Forecast",
             ),
         ),  # end of Forecast tab
         (
@@ -463,9 +489,11 @@ def define_tabs_2(_, wm, pm, cfg, disclaimer):
                     sizing_mode="stretch_width",
                     collapsed=True,
                 ),
+                name="Bulletin",
             ),
         ),
         (_("Disclaimer"), disclaimer),
+        active=1,  # Start on Predictors. SnowMapper loads on selection.
         dynamic=True,
         sizing_mode="stretch_both",
     )
