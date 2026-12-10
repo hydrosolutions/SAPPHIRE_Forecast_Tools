@@ -768,8 +768,17 @@ def test_exact_protects_existing_forecast_that_arrives_during_compute(exact_run)
     assert client.rows[key_tuple(current)]["q"] == 99.0
 
 
-@pytest.mark.parametrize("runoff_state", ["both", "alias-only", "canonical-outage"])
-def test_exact_padded_inputs_write_canonical_keys_and_protect_the_rest(
+@pytest.mark.parametrize(
+    "runoff_state",
+    [
+        "canonical-stale",
+        "canonical-null",
+        "canonical-conflict",
+        "configured-missing",
+        "configured-outage",
+    ],
+)
+def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_keys(
     exact_run, monkeypatch, tmp_path, runoff_state
 ):
     import data_interface
@@ -802,16 +811,21 @@ def test_exact_padded_inputs_write_canonical_keys_and_protect_the_rest(
             assert code in {"43", "0043"}
             assert kwargs["horizon"] == "day"
             assert kwargs["end_date"] == EXACT_ISSUE.isoformat()
+            runoff_reads.append((code, skip))
             if skip:
                 return pd.DataFrame()
-            runoff_reads.append(code)
             if code == "43":
-                if runoff_state == "canonical-outage":
+                date = EXACT_ISSUE
+                if runoff_state == "canonical-stale":
+                    date -= dt.timedelta(days=1)
+                value = None if runoff_state == "canonical-null" else 4.0
+            else:
+                if runoff_state == "configured-outage":
                     raise OSError("Synthetic runoff API outage")
-                if runoff_state == "alias-only":
+                if runoff_state == "configured-missing":
                     return pd.DataFrame()
-            value = 4.0 if code == "43" else 3.0
-            return pd.DataFrame({"date": [EXACT_ISSUE], "code": [code], "discharge": [value]})
+                date, value = EXACT_ISSUE, 3.0
+            return pd.DataFrame({"date": [date], "code": [code], "discharge": [value]})
 
     api = InputAPI()
     monkeypatch.setenv("ieasyforecast_intermediate_data_path", str(tmp_path))
@@ -840,8 +854,7 @@ def test_exact_padded_inputs_write_canonical_keys_and_protect_the_rest(
         assert interface.station_codes == ["0043"]
         assert kwargs["station_codes"] == ["43"]
         assert temporal["code"].unique().tolist() == [43]
-        expected_runoff = 4.0 if runoff_state == "both" else 3.0
-        assert temporal["discharge"].dropna().tolist() == [expected_runoff]
+        assert temporal["discharge"].dropna().tolist() == [3.0]
         assert static[["code", "LAT"]].to_dict("records") == [{"code": 43, "LAT": 44.0}]
         return _exact_records(config, model, EXACT_ISSUE, ["43"], kwargs["forecast_writer"])
 
@@ -852,33 +865,50 @@ def test_exact_padded_inputs_write_canonical_keys_and_protect_the_rest(
     dependency = dict(key(config, "LR_Base", EXACT_ISSUE.isoformat(), "43"), flag=0, q=8.0)
     older = dict(key(config, "GBT", "2026-11-10", "43"), flag=0, q=9.0)
     client = LeasedClient([current, dependency, older])
+    plan = {"month_0": {"GBT": ["0042", "0043"]}}
 
-    result = exact_run(
-        config,
-        client,
-        {"month_0": {"GBT": ["0042", "0043"]}},
-        compute=None,
-        weather_request=request,
-    )
+    result = exact_run(config, client, plan, compute=None, weather_request=request)
 
-    if runoff_state == "canonical-outage":
-        assert result["status"] == "error", result
-        assert result["protected"] == 1
-        assert "Synthetic runoff API outage" in result["errors"][0]["reason"]
-        assert not client.writes and not meteorology_reads
-        assert runoff_reads == ["43"]
-        return
-
-    assert result["status"] == "complete", result
-    assert (result["protected"], result["recovered"]) == (1, 1)
-    assert [source["code"] for source in result["verified_sources"]] == ["42", "43"]
-    assert [record["code"] for record in client.writes] == ["43"]
+    assert result["protected"] == 1
     assert {query["code"] for query in client.reads} == {"42", "43"}
     assert client.rows[key_tuple(current)] == current
     assert client.rows[key_tuple(older)] == older
     assert client.rows[key_tuple(dependency)] == dependency
+
+    if runoff_state == "configured-outage":
+        assert result["status"] == "error", result
+        assert result["errors"][0]["code"] == "43"
+        assert "Synthetic runoff API outage" in result["errors"][0]["reason"]
+        assert not client.writes and not meteorology_reads
+        assert runoff_reads == [("0043", 0)]
+        return
+
     assert meteorology_reads == ["P", "T"]
-    assert runoff_reads == (["43", "0043"] if runoff_state == "alias-only" else ["43"])
+    if runoff_state == "configured-missing":
+        assert result["status"] == "pending", result
+        assert not result["errors"] and not client.writes
+        assert [source["code"] for source in result["verified_sources"]] == ["42"]
+        assert [source["code"] for source in result["pending"]] == ["43"]
+        assert result["pending"][0]["reason"] == "Required inputs or result missing"
+        assert runoff_reads == [("0043", 0)]
+        return
+
+    assert result["status"] == "complete", result
+    assert result["recovered"] == 1
+    assert [source["code"] for source in result["verified_sources"]] == ["42", "43"]
+    assert [record["code"] for record in client.writes] == ["43"]
+    assert runoff_reads == [("0043", 0), ("0043", 1)]
+
+    def unexpected_input_read(_):
+        pytest.fail("Healthy exact recovery must not reopen the input data interface")
+
+    monkeypatch.setattr(data_interface, "_api_client", unexpected_input_read)
+    writes = copy.deepcopy(client.writes)
+    replay = exact_run(config, client, plan, compute=None, weather_request=request)
+    assert replay["status"] == "complete", replay
+    assert (replay["protected"], replay["recovered"]) == (2, 0)
+    assert replay["verified_sources"] == result["verified_sources"]
+    assert client.writes == writes
 
 
 @pytest.mark.parametrize(

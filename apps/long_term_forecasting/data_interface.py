@@ -172,28 +172,6 @@ class DataInterfaceDB:
         )
         return self._normalize_input(df, {"discharge": "discharge"})
 
-    def _get_runoff_for_station_aliases(self, end_date):
-        """Select one runoff series per station, preferring the canonical key."""
-        if not self.station_codes:
-            raise ValueError("Runoff alias resolution requires explicit station codes")
-        frames = []
-        for alias in self.station_codes:
-            code = str(int(alias))
-            frame = _read_api_pages(
-                self.client.read_runoff, [code], horizon="day", end_date=end_date
-            )
-            if frame.empty and code != alias:
-                code = alias
-                frame = _read_api_pages(
-                    self.client.read_runoff, [code], horizon="day", end_date=end_date
-                )
-            if not frame.empty:
-                if not frame["code"].eq(code).all():
-                    raise ValueError("Runoff response does not match the requested station key")
-                frames.append(frame)
-        runoff = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        return self._normalize_input(runoff, {"discharge": "discharge"})
-
     def get_snow_data(self, variable, code=None, start_date=None, end_date=None):
         variable = variable.upper()
         df = self._read_input(
@@ -326,6 +304,9 @@ class DataInterfaceDB:
         """
         Retrieve the base dataset for long-term forecasting.
 
+        normalize_station_aliases applies to static feature matching.
+        API inputs use the configured station codes.
+
         Returns:
             Dict with temporal_data, static_data, and offset information
         """
@@ -333,11 +314,7 @@ class DataInterfaceDB:
 
         # Load discharge from database
         end_date = today.strftime("%Y-%m-%d")
-        discharge = (
-            self._get_runoff_for_station_aliases(end_date)
-            if normalize_station_aliases
-            else self.get_runoff_data(end_date=end_date)
-        )
+        discharge = self.get_runoff_data(end_date=end_date)
         # max date where discharge is not nan
         max_date_discharge = discharge[discharge["discharge"].notna()]["date"].max()
 
