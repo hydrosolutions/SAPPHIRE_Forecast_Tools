@@ -92,8 +92,16 @@ def expected_key(config, model, issue, code):
     )
 
 
+def _forecast_station_code(input_code):
+    """Match the station code serialized by prepare_long_forecast_records."""
+    try:
+        return str(int(input_code))
+    except ValueError:
+        raise ValueError("Exact recovery station aliases must be integer codes") from None
+
+
 def _exact_base_data_codes(temporal, config, model, issue, codes):
-    """Use real finite rows for required offsets, excluding padded weather dates."""
+    """Find canonical stations with finite inputs at the required offsets."""
     requirements = config.get_data_dependencies(model_name=model)
     dates = pd.to_datetime(temporal["date"])
     temporal_codes = temporal["code"].astype(str)
@@ -134,6 +142,9 @@ def _compute(config, model, issue, codes, writer, cache, *, exact=False, weather
     if exact:
         _require_weather_request(weather_request, issue)
         load_options["recap_weather"] = replace(weather_request, station_codes=tuple(codes))
+        canonical_codes = [_forecast_station_code(code) for code in codes]
+        if canonical_codes != codes:
+            load_options["normalize_station_aliases"] = True
     initialize_today(issue.isoformat())
     try:
         cache_key = (issue, tuple(codes), config.get_forcing_HRU())
@@ -148,7 +159,9 @@ def _compute(config, model, issue, codes, writer, cache, *, exact=False, weather
         static = data["static_data"]
         options = {}
         if exact:
-            codes = _exact_base_data_codes(temporal, config, model, issue, codes)
+            # Base data normalizes preprocessing aliases to integers. Forecast
+            # dependencies and writes use the same canonical station identity.
+            codes = _exact_base_data_codes(temporal, config, model, issue, canonical_codes)
             if not codes:
                 return False
             temporal = temporal.loc[temporal["code"].astype(str).isin(codes)]
@@ -381,6 +394,7 @@ def _plan_exact(issue, planned_modes, permitted_modes, config_factory):
 
     plan = []
     keys = set()
+    input_aliases = {}
     for mode, targets in planned_modes.items():
         if mode not in permitted_modes or mode in NON_OPERATIONAL_MODES:
             raise ValueError(f"Unsupported exact recovery mode {mode}")
@@ -415,13 +429,16 @@ def _plan_exact(issue, planned_modes, permitted_modes, config_factory):
             ):
                 raise ValueError(f"Invalid explicit station scope for {mode}/{model}")
             expected = {}
-            for code in codes:
+            for input_code in codes:
+                code = _forecast_station_code(input_code)
+                if input_aliases.setdefault(code, input_code) != input_code:
+                    raise ValueError("Conflicting input aliases for the same forecast station")
                 key = expected_key(config, model, issue, code)
                 token = key_tuple(key)
                 if token in keys:
                     raise ValueError("Duplicate configured raw identities")
                 keys.add(token)
-                expected[token] = key
+                expected[token] = (key, input_code)
             plan.append((mode, config, model, expected))
     return plan
 
@@ -433,7 +450,8 @@ def _run_exact_model(mode, config, model, issue, expected, client, compute, summ
         return {"mode": mode, "member": model, **key}
 
     selected = {}
-    for token, key in expected.items():
+    input_codes = []
+    for token, (key, input_code) in expected.items():
         try:
             current = read_exact(client, key)
             if healthy(current):
@@ -458,6 +476,7 @@ def _run_exact_model(mode, config, model, issue, expected, client, compute, summ
                 )
             else:
                 selected[token] = key
+                input_codes.append(input_code)
         except Exception as error:
             summary["errors"].append({**details(key), "reason": str(error)})
     if not selected:
@@ -497,7 +516,7 @@ def _run_exact_model(mode, config, model, issue, expected, client, compute, summ
         return not failed and set(selected) == finished
 
     try:
-        success = compute(config, model, issue, [key["code"] for key in selected.values()], writer)
+        success = compute(config, model, issue, input_codes, writer)
     except WeatherNotReady:
         summary["pending"].extend(
             {**details(key), "reason": "Verified weather unavailable"}
@@ -540,7 +559,8 @@ def run_exact_issue(
 ):
     """Recover exact raw LT keys within one verified forcing and writer lease.
 
-    planned_modes maps each due configured mode to exact member/station lists.
+    planned_modes maps each due configured mode to member lists of configured
+    input station aliases. Verified forecast keys use canonical API codes.
     The caller supplies permitted deployment modes, configured station scope,
     and a context manager covering the verified weather snapshot and all
     competing forecast writes. Built-in compute also requires a weather request

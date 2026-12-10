@@ -766,3 +766,130 @@ def test_exact_protects_existing_forecast_that_arrives_during_compute(exact_run)
     assert result["protected"] == 1
     assert not client.writes
     assert client.rows[key_tuple(current)]["q"] == 99.0
+
+
+@pytest.mark.parametrize("runoff_state", ["both", "alias-only", "canonical-outage"])
+def test_exact_padded_inputs_write_canonical_keys_and_protect_the_rest(
+    exact_run, monkeypatch, tmp_path, runoff_state
+):
+    import data_interface
+    import run_forecast as runner
+    from recap_weather_state import RecapWeatherState, WeatherGeneration, api_weather_backend
+
+    class ForcingConfig(Config):
+        def get_forcing_HRU(self):
+            return "synthetic"
+
+        def get_data_dependencies(self, model_name):
+            return {"Discharge": 0, "EMCWF_Forecast": -6}
+
+    request = _weather_request(stations=("0042", "0043"))
+    dates = pd.date_range(request.first_day, request.last_day)
+    meteorology_reads = []
+    runoff_reads = []
+
+    class InputAPI:
+        base_url = "http://api.example.test:8000"
+
+        def read_meteo(self, *, code, meteo_type, skip, **kwargs):
+            assert code == "0043"
+            if skip:
+                return pd.DataFrame()
+            meteorology_reads.append(meteo_type)
+            return pd.DataFrame({"code": code, "date": dates, "value": 2.0})
+
+        def read_runoff(self, *, code, skip, **kwargs):
+            assert code in {"43", "0043"}
+            assert kwargs["horizon"] == "day"
+            assert kwargs["end_date"] == EXACT_ISSUE.isoformat()
+            if skip:
+                return pd.DataFrame()
+            runoff_reads.append(code)
+            if code == "43":
+                if runoff_state == "canonical-outage":
+                    raise OSError("Synthetic runoff API outage")
+                if runoff_state == "alias-only":
+                    return pd.DataFrame()
+            value = 4.0 if code == "43" else 3.0
+            return pd.DataFrame({"date": [EXACT_ISSUE], "code": [code], "discharge": [value]})
+
+    api = InputAPI()
+    monkeypatch.setenv("ieasyforecast_intermediate_data_path", str(tmp_path))
+    monkeypatch.setenv("ieasyhydroforecast_models_and_scalers_path", str(tmp_path))
+    monkeypatch.setenv("ieasyhydroforecast_ml_long_term_path_to_static", "static.csv")
+    monkeypatch.setenv("SAPPHIRE_DG_PROVIDER", "recap")
+    monkeypatch.setattr(data_interface.sl, "load_environment", lambda: None)
+    monkeypatch.setattr(data_interface, "_api_client", lambda _: api)
+    pd.DataFrame({"CODE": [42, 43, 99], "LAT": [42.0, 44.0, 46.0]}).to_csv(
+        tmp_path / "static.csv", index=False
+    )
+    state = RecapWeatherState(tmp_path)
+    generation = WeatherGeneration(
+        EXACT_ISSUE,
+        dt.datetime.combine(EXACT_ISSUE, dt.time(), dt.UTC),
+        request.first_day,
+        request.last_day,
+        frozenset({"weather"}),
+        f"{api_weather_backend(api.base_url)}.synthetic",
+    )
+    with state.writer() as writer:
+        writer.begin(generation)
+        writer.publish(generation)
+
+    def run_single(interface, config, model, temporal, static, *offsets, **kwargs):
+        assert interface.station_codes == ["0043"]
+        assert kwargs["station_codes"] == ["43"]
+        assert temporal["code"].unique().tolist() == [43]
+        expected_runoff = 4.0 if runoff_state == "both" else 3.0
+        assert temporal["discharge"].dropna().tolist() == [expected_runoff]
+        assert static[["code", "LAT"]].to_dict("records") == [{"code": 43, "LAT": 44.0}]
+        return _exact_records(config, model, EXACT_ISSUE, ["43"], kwargs["forecast_writer"])
+
+    monkeypatch.setattr(runner, "run_single_model", run_single)
+    config = ForcingConfig()
+    config.dependencies = {"GBT": ["LR_Base"]}
+    current = dict(key(config, "GBT", EXACT_ISSUE.isoformat(), "42"), flag=0, q=7.0)
+    dependency = dict(key(config, "LR_Base", EXACT_ISSUE.isoformat(), "43"), flag=0, q=8.0)
+    older = dict(key(config, "GBT", "2026-11-10", "43"), flag=0, q=9.0)
+    client = LeasedClient([current, dependency, older])
+
+    result = exact_run(
+        config,
+        client,
+        {"month_0": {"GBT": ["0042", "0043"]}},
+        compute=None,
+        weather_request=request,
+    )
+
+    if runoff_state == "canonical-outage":
+        assert result["status"] == "error", result
+        assert result["protected"] == 1
+        assert "Synthetic runoff API outage" in result["errors"][0]["reason"]
+        assert not client.writes and not meteorology_reads
+        assert runoff_reads == ["43"]
+        return
+
+    assert result["status"] == "complete", result
+    assert (result["protected"], result["recovered"]) == (1, 1)
+    assert [source["code"] for source in result["verified_sources"]] == ["42", "43"]
+    assert [record["code"] for record in client.writes] == ["43"]
+    assert {query["code"] for query in client.reads} == {"42", "43"}
+    assert client.rows[key_tuple(current)] == current
+    assert client.rows[key_tuple(older)] == older
+    assert client.rows[key_tuple(dependency)] == dependency
+    assert meteorology_reads == ["P", "T"]
+    assert runoff_reads == (["43", "0043"] if runoff_state == "alias-only" else ["43"])
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        {"GBT": ["0043", "43"]},
+        {"GBT": ["0043"], "LR_Base": ["43"]},
+    ],
+)
+def test_exact_conflicting_aliases_fail_before_any_api_read(exact_run, members):
+    client = LeasedClient()
+    with pytest.raises(ValueError, match="Conflicting input aliases"):
+        exact_run(Config(), client, {"month_0": members})
+    assert not client.reads and not client.writes

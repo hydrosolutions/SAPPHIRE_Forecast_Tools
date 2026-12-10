@@ -172,6 +172,28 @@ class DataInterfaceDB:
         )
         return self._normalize_input(df, {"discharge": "discharge"})
 
+    def _get_runoff_for_station_aliases(self, end_date):
+        """Select one runoff series per station, preferring the canonical key."""
+        if not self.station_codes:
+            raise ValueError("Runoff alias resolution requires explicit station codes")
+        frames = []
+        for alias in self.station_codes:
+            code = str(int(alias))
+            frame = _read_api_pages(
+                self.client.read_runoff, [code], horizon="day", end_date=end_date
+            )
+            if frame.empty and code != alias:
+                code = alias
+                frame = _read_api_pages(
+                    self.client.read_runoff, [code], horizon="day", end_date=end_date
+                )
+            if not frame.empty:
+                if not frame["code"].eq(code).all():
+                    raise ValueError("Runoff response does not match the requested station key")
+                frames.append(frame)
+        runoff = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        return self._normalize_input(runoff, {"discharge": "discharge"})
+
     def get_snow_data(self, variable, code=None, start_date=None, end_date=None):
         variable = variable.upper()
         df = self._read_input(
@@ -265,7 +287,7 @@ class DataInterfaceDB:
     # ─────────────────────────────────────────────────────────────
     # STATIC FEATURES (Still CSV-based, could be migrated later)
     # ─────────────────────────────────────────────────────────────
-    def _prepare_static_data(self) -> pd.DataFrame:
+    def _prepare_static_data(self, *, normalize_codes=False) -> pd.DataFrame:
         """Prepare static features dataset."""
         static_features = pd.read_csv(self.PATH_TO_STATIC_FEATURES)
         if "CODE" in static_features.columns:
@@ -275,9 +297,19 @@ class DataInterfaceDB:
             and len(self.station_codes) > 0
             and "code" in static_features.columns
         ):
-            static_features = static_features[
-                static_features["code"].astype(str).isin(self.station_codes)
-            ].reset_index(drop=True)
+            if normalize_codes:
+                codes = pd.to_numeric(static_features["code"], errors="coerce")
+                selected = codes.isin(int(code) for code in self.station_codes)
+                static_features = static_features.loc[selected].assign(
+                    code=codes.loc[selected].astype(int)
+                )
+                if static_features["code"].duplicated().any():
+                    raise ValueError("Static features contain duplicate forecast stations")
+            else:
+                static_features = static_features.loc[
+                    static_features["code"].astype(str).isin(self.station_codes)
+                ]
+            static_features = static_features.reset_index(drop=True)
         return static_features
 
     # ─────────────────────────────────────────────────────────────
@@ -289,6 +321,7 @@ class DataInterfaceDB:
         start_date: str | None = None,
         *,
         recap_weather: WeatherReadRequest | None = None,
+        normalize_station_aliases: bool = False,
     ) -> dict[str, Any]:
         """
         Retrieve the base dataset for long-term forecasting.
@@ -299,7 +332,12 @@ class DataInterfaceDB:
         today = get_today()
 
         # Load discharge from database
-        discharge = self.get_runoff_data(end_date=today.strftime("%Y-%m-%d"))
+        end_date = today.strftime("%Y-%m-%d")
+        discharge = (
+            self._get_runoff_for_station_aliases(end_date)
+            if normalize_station_aliases
+            else self.get_runoff_data(end_date=end_date)
+        )
         # max date where discharge is not nan
         max_date_discharge = discharge[discharge["discharge"].notna()]["date"].max()
 
@@ -326,7 +364,11 @@ class DataInterfaceDB:
                 drop=True
             )
 
-        static_data = self._prepare_static_data()
+        static_data = (
+            self._prepare_static_data(normalize_codes=True)
+            if normalize_station_aliases
+            else self._prepare_static_data()
+        )
 
         temporal_data = self._clean_data(temporal_data)
 
