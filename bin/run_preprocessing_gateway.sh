@@ -3,9 +3,56 @@
 # This script runs only the GATEWAY preprocessing step for SAPPHIRE forecast tools
 # This can run early (10:00 local time) as it doesn't depend on daily runoff data
 # Usage: bash bin/run_preprocessing_gateway.sh <env_file_path>
+# Staging: append --stage-recap --issue-date YYYY-MM-DD --first-day YYYY-MM-DD
+#          --last-day YYYY-MM-DD --streams weather[,ensemble] --attempt-id ID
 
 # Source the common functions
 source "$(dirname "$0")/utils/common_functions.sh"
+
+run_staged_recap_gateway() (
+    local configuration_file=$1
+    shift
+    read_configuration "$configuration_file" || exit 1
+
+    local provider organization stage_config
+    provider=$(printf '%s' "${SAPPHIRE_DG_PROVIDER:-}" | awk '{$1=$1; print tolower($0)}')
+    organization=$(printf '%s' "${ieasyhydroforecast_organization:-}" | awk '{$1=$1; print tolower($0)}')
+    if [[ "$provider" != recap && ( -n "$provider" || "$organization" != kghm ) ]]; then
+        echo '| Explicit staging requires the Recap gateway provider.' >&2
+        exit 2
+    fi
+
+    stage_config=$(mktemp "$(pwd)/.recap-luigi.XXXXXX") || exit 1
+    trap 'rm -f -- "$stage_config"' EXIT
+    cat > "$stage_config" <<'EOF'
+[worker]
+check_complete_on_run = true
+send_failure_email = false
+
+[email]
+format = none
+EOF
+
+    export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-sapphire}"
+    docker compose -f bin/docker-compose-luigi.yml run --no-deps --user root --rm \
+        -v "$stage_config:/app/recap-luigi.cfg:ro" \
+        -e LUIGI_CONFIG_PATH=/app/recap-luigi.cfg -e SAPPHIRE_DG_PROVIDER=recap \
+        preprocessing-gateway uv run python -c \
+        'from apps.pipeline.pipeline_docker import run_staged_recap_weather; raise SystemExit(run_staged_recap_weather())' \
+        "$@"
+    case "$?" in
+        0) echo '| Staged Recap weather: READY.'; exit 0 ;;
+        75) echo '| Staged Recap weather: DEFERRED.'; exit 75 ;;
+        *) echo '| Staged Recap weather: FAILED.' >&2; exit 1 ;;
+    esac
+)
+
+if [ "${2:-}" = --stage-recap ]; then
+    recap_environment=$1
+    shift 2
+    run_staged_recap_gateway "$recap_environment" "$@"
+    exit "$?"
+fi
 
 # Print the banner
 print_banner

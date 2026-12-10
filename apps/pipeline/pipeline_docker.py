@@ -122,7 +122,7 @@ def get_marker_filepath(task_name, date=None, time_slot=None):
     return f"{MARKER_DIR}/{task_name}_{date}.marker"
 
 
-def get_gateway_dependency(time_slot=None):
+def get_gateway_dependency(time_slot=None, *, recap_request=None):
     """Returns the appropriate gateway task based on whether it already ran.
 
     For daily runs (time_slot is None), this function checks if the preprocessing
@@ -137,11 +137,17 @@ def get_gateway_dependency(time_slot=None):
 
     Args:
         time_slot: Optional time slot for sub-daily forecasts (None for daily)
+        recap_request: Explicit issue, date range, and streams for staged Recap readiness.
 
     Returns:
         ExternalPreprocessingGateway if already ran (daily runs only),
         else PreprocessingGatewayQuantileMapping.
     """
+    if recap_request is not None:
+        dependency = ExternalRecapWeatherReady(**recap_request)
+        dependency.validate_request()
+        return dependency
+
     today = datetime.date.today()
 
     # Daily runs: allow reuse via ExternalPreprocessingGateway
@@ -470,6 +476,235 @@ class ExternalPreprocessingGateway(luigi.ExternalTask):
         # Look for a marker file that indicates preprocessing is complete
         marker_file = get_marker_filepath("preprocessing_gateway", date=self.date)
         return luigi.LocalTarget(f"{marker_file}")
+
+
+def _recap_intermediate_path():
+    path = env.get("ieasyforecast_intermediate_data_path")
+    if not path:
+        raise ValueError("Recap weather requires the mounted intermediate data path")
+    return get_bind_path(path)
+
+
+def _configured_recap_backend():
+    from recap_weather_state import (
+        DEFAULT_WEATHER_API_URL,
+        api_weather_backend,
+        csv_weather_backend,
+    )
+
+    if env.get("SAPPHIRE_API_ENABLED", "true").lower() == "true":
+        return api_weather_backend(env.get("SAPPHIRE_API_URL", DEFAULT_WEATHER_API_URL))
+    intermediate = _recap_intermediate_path()
+    control = env.get("ieasyhydroforecast_OUTPUT_PATH_CM", "").strip()
+    if not control:
+        raise ValueError("Recap CSV readiness requires the configured control-member path")
+    return csv_weather_backend(intermediate, os.path.join(intermediate, control))
+
+
+class ExternalRecapWeatherReady(luigi.ExternalTask):
+    """Inspect the active weather generation for an explicitly dated request."""
+
+    issue_date = luigi.DateParameter()
+    first_day = luigi.DateParameter()
+    last_day = luigi.DateParameter()
+    streams = luigi.TupleParameter(default=("weather",))
+    backend_identity = luigi.OptionalParameter(default=None)
+
+    def validate_request(self):
+        from recap_weather_state import uses_recap_weather
+
+        if not uses_recap_weather(
+            env.get("SAPPHIRE_DG_PROVIDER"), env.get("ieasyhydroforecast_organization")
+        ):
+            raise ValueError("Explicit Recap weather readiness requires the Recap provider")
+        if self.first_day > self.last_day:
+            raise ValueError("Recap weather readiness has a reversed date range")
+        if (
+            not self.streams
+            or any(stream not in ("weather", "ensemble", "snow") for stream in self.streams)
+            or len(set(self.streams)) != len(self.streams)
+        ):
+            raise ValueError("Recap weather readiness requires distinct known input streams")
+        backend = _configured_recap_backend()
+        if self.backend_identity is not None and self.backend_identity != backend:
+            raise ValueError("Recap weather request does not match the configured backend")
+        return backend
+
+    def ready_generation(self):
+        from recap_weather_state import RecapWeatherState
+
+        backend = self.validate_request()
+        generation = RecapWeatherState(_recap_intermediate_path()).ready()
+        if (
+            generation is not None
+            and generation.matches_backend(backend)
+            and generation.covers(
+                self.issue_date, self.first_day, self.last_day, frozenset(self.streams)
+            )
+        ):
+            return generation
+        return None
+
+    def complete(self):
+        # Forecast readers must use the shared reader lease while loading inputs.
+        return self.ready_generation() is not None
+
+
+class RecapWeatherPublicationAttempt(DockerTaskBase):
+    """Run an explicit publication attempt and record its outcome separately from readiness."""
+
+    issue_date = luigi.DateParameter()
+    first_day = luigi.DateParameter()
+    last_day = luigi.DateParameter()
+    streams = luigi.TupleParameter(default=("weather",))
+    attempt_id = luigi.Parameter()
+    backend_identity = luigi.OptionalParameter(default=None)
+
+    def output(self):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.attempt_id):
+            raise ValueError("Recap weather attempt ID must be a short opaque ASCII token")
+        return luigi.LocalTarget(
+            os.path.join(
+                _recap_intermediate_path(),
+                "recap_weather",
+                "attempts",
+                self.issue_date.isoformat(),
+                f"{self.attempt_id}.json",
+            )
+        )
+
+    def _scope(self):
+        return {
+            "attempt_id": self.attempt_id,
+            "issue_date": self.issue_date.isoformat(),
+            "first_day": self.first_day.isoformat(),
+            "last_day": self.last_day.isoformat(),
+            "streams": list(self.streams),
+            "backend_identity": self.backend_identity or _configured_recap_backend(),
+        }
+
+    def run(self):
+        dependency = get_gateway_dependency(
+            recap_request={
+                "issue_date": self.issue_date,
+                "first_day": self.first_day,
+                "last_day": self.last_day,
+                "streams": self.streams,
+                "backend_identity": self.backend_identity or _configured_recap_backend(),
+            }
+        )
+        receipt = self.output()
+        volumes = setup_docker_volumes(env)
+        _, exit_status, _ = self.run_docker_container(
+            image_name="sapphire-prepgateway",
+            container_name="recap-weather-publication",
+            volumes=volumes,
+            environment=[
+                f"ieasyhydroforecast_env_file_path={env_file_path}",
+                "SAPPHIRE_DG_PROVIDER=recap",
+            ],
+            attempt_number=1,
+            command=[
+                "uv",
+                "run",
+                "publish_recap_weather.py",
+                "--issue-date",
+                self.issue_date.isoformat(),
+            ],
+        )
+        generation = None
+        if exit_status == 0:
+            ready = dependency.ready_generation()
+            if ready is None:
+                raise RuntimeError(
+                    f"Recap publisher exited 0 without verified weather for {self.issue_date}"
+                )
+            generation = ready.generation
+        elif exit_status != 75:
+            raise RuntimeError(
+                f"Recap publication failed for {self.issue_date} (exit {exit_status})"
+            )
+
+        status = "READY" if generation is not None else "DEFERRED"
+        with receipt.open("w") as stream:
+            json.dump({**self._scope(), "status": status, "generation": generation}, stream)
+        print(f"Recap publication attempt {self.attempt_id} for {self.issue_date}: {status}")
+
+
+def run_staged_recap_weather(argv=None):
+    """Return the verified staged Luigi result to the gateway host launcher."""
+    import argparse
+
+    from luigi.execution_summary import LuigiStatusCode
+
+    def iso_day(value):
+        try:
+            parsed = datetime.date.fromisoformat(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError("expected YYYY-MM-DD") from None
+        if parsed.isoformat() != value:
+            raise argparse.ArgumentTypeError("expected YYYY-MM-DD")
+        return parsed
+
+    parser = argparse.ArgumentParser(description=run_staged_recap_weather.__doc__)
+    parser.add_argument("--issue-date", type=iso_day, required=True)
+    parser.add_argument("--first-day", type=iso_day, required=True)
+    parser.add_argument("--last-day", type=iso_day, required=True)
+    parser.add_argument("--streams", type=lambda value: tuple(value.split(",")), required=True)
+    parser.add_argument("--attempt-id", required=True)
+    args = parser.parse_args(argv)
+    if not args.first_day <= args.issue_date <= args.last_day:
+        parser.error("the weather range must include the exact issue date")
+    if not {"weather"} <= set(args.streams) <= {"weather", "ensemble"}:
+        parser.error("staged Recap publication verifies weather and optional ensemble forcing")
+    request = vars(args).copy()
+    attempt_id = request.pop("attempt_id")
+    try:
+        request["backend_identity"] = _configured_recap_backend()
+        dependency = get_gateway_dependency(recap_request=request)
+        attempt = RecapWeatherPublicationAttempt(attempt_id=attempt_id, **request)
+        receipt = attempt.output()
+    except ValueError as error:
+        parser.error(str(error))
+
+    # This one-off worker uses a private local scheduler. Reserve this attempt
+    # across workers before scheduling and keep the receipt for later inspection.
+    os.makedirs(os.path.dirname(receipt.path), exist_ok=True)
+    reservation = f"{receipt.path}.running"
+    try:
+        os.mkdir(reservation)
+    except FileExistsError:
+        print("Recap publication attempt ID is already reserved; choose a fresh ID")
+        return 1
+    try:
+        if receipt.exists():
+            print("Recap publication attempt ID is already recorded; choose a fresh ID")
+            return 1
+        outcome = luigi.build([attempt], local_scheduler=True, detailed_summary=True)
+        if outcome.status != LuigiStatusCode.SUCCESS:
+            return 1
+        try:
+            with receipt.open("r") as stream:
+                result = json.load(stream)
+            scope = attempt._scope()
+            if not isinstance(result, dict) or not all(
+                result.get(k) == v for k, v in scope.items()
+            ):
+                raise ValueError("wrong attempt scope")
+            if result.get("status") == "DEFERRED" and result.get("generation", "missing") is None:
+                return 75
+            if result.get("status") == "READY":
+                ready = dependency.ready_generation()
+                if ready is not None and ready.generation == result.get("generation"):
+                    return 0
+        except (OSError, ValueError):
+            pass
+        print(
+            "Recap publication did not produce a verified attempt receipt for the requested issue"
+        )
+        return 1
+    finally:
+        os.rmdir(reservation)
 
 
 class ExternalPreprocessingRunoff(luigi.ExternalTask):

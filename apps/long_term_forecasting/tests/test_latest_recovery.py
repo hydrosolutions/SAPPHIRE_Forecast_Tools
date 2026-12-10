@@ -6,12 +6,14 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
 import pytest
 import recover_latest_forecasts as recovery
 from long_term_recovery_io import key_tuple
+from recap_weather_state import WeatherNotReady, WeatherReadRequest
 
 
 class Config:
@@ -441,3 +443,326 @@ def test_recovery_cli_starts_in_fresh_application_process():
     assert result.returncode == 0, result.stdout + result.stderr
     assert "--forecast-date" in result.stdout
     assert "--handoff" in result.stdout
+
+
+EXACT_ISSUE = dt.date(2026, 12, 10)
+
+
+def _weather_request(issue=EXACT_ISSUE, *, stations=None):
+    return WeatherReadRequest(
+        issue, issue - dt.timedelta(days=1), issue + dt.timedelta(days=11), stations
+    )
+
+
+class LeasedClient(Client):
+    def __init__(self, rows=()):
+        super().__init__(rows)
+        self.active = False
+        self.reads = []
+
+    @contextmanager
+    def lease(self):
+        assert not self.active
+        self.active = True
+        try:
+            yield
+        finally:
+            self.active = False
+
+    def read_long_term_forecasts(self, **query):
+        assert self.active
+        self.reads.append(query)
+        return super().read_long_term_forecasts(**query)
+
+    def write_long_forecasts(self, rows):
+        assert self.active
+        return super().write_long_forecasts(rows)
+
+
+def _exact_records(config, model, issue, codes, writer):
+    return writer(
+        forecast_df=pd.DataFrame(
+            [
+                dict(key(config, model, issue.isoformat(), code), flag=1, **{f"Q_{model}": 12.0})
+                for code in codes
+            ]
+        ),
+        model_name=model,
+        horizon_type=config.get_horizon_type(),
+        horizon_value=config.lead,
+    )
+
+
+@pytest.fixture
+def exact_run(monkeypatch):
+    monkeypatch.setenv("SAPPHIRE_TEST_ENV", "false")
+    monkeypatch.setenv("SAPPHIRE_API_ENABLED", "true")
+    monkeypatch.setenv("LT_FAILED_ISSUE_RECOVERY_ENABLED", "true")
+
+    def run(
+        config, client, plan, *, issue=EXACT_ISSUE, compute=_exact_records, weather_request=None
+    ):
+        return recovery.run_exact_issue(
+            issue,
+            plan,
+            client,
+            lease=client.lease(),
+            permitted_modes=["month_0", "monthly"],
+            weather_request=weather_request,
+            config_factory=lambda _: config,
+            compute=compute,
+        )
+
+    return run
+
+
+def test_exact_month_zero_protects_healthy_and_reports_verified_source_keys(exact_run, monkeypatch):
+    config = Config(models=("GBT",), months={"GBT": [12]})
+    current = dict(key(config, "GBT", EXACT_ISSUE.isoformat(), "90001"), flag=0, q=7.0)
+    older = dict(key(config, "GBT", "2026-11-10", "90002"), flag=0, q=99.0)
+    failed = dict(key(config, "GBT", EXACT_ISSUE.isoformat(), "90002"), flag=2, q_obs=11.0)
+    client = LeasedClient([current, older, failed])
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Exact execution must not use the latest selector or v1 handoff")
+
+    monkeypatch.setattr(recovery, "latest_issue", forbidden)
+    monkeypatch.setattr(recovery, "_handoff", forbidden)
+    result = exact_run(config, client, {"month_0": {"GBT": ["90001", "90002"]}})
+
+    assert result["status"] == "complete", result
+    assert (result["protected"], result["recovered"]) == (1, 1)
+    assert [source["code"] for source in result["verified_sources"]] == ["90001", "90002"]
+    assert [row["code"] for row in client.writes] == ["90002"]
+    assert client.writes[0]["flag"] == 1
+    assert client.writes[0]["q_obs"] == 11.0
+    assert client.rows[key_tuple(current)] == current
+    assert client.rows[key_tuple(older)] == older
+    assert all(
+        query["start_date"] == query["end_date"] == EXACT_ISSUE.isoformat()
+        for query in client.reads
+    )
+
+
+@pytest.mark.parametrize(
+    "issue,plan,expected",
+    [
+        (dt.date(2026, 12, 11), {"month_0": {"GBT": ["90001"]}}, "not due"),
+        (dt.date(2026, 11, 10), {"month_0": {"GBT": ["90001"]}}, "not due"),
+        (EXACT_ISSUE, {"month_0": {"LR_Base": ["90001"]}}, "raw member"),
+        (EXACT_ISSUE, {"month_1": {"GBT": ["90001"]}}, "Unsupported exact recovery mode"),
+        (EXACT_ISSUE, {"monthly": {"GBT": ["90001"]}}, "Unsupported exact recovery mode"),
+        (EXACT_ISSUE, {"month_0": {"GBT": []}}, "station scope"),
+    ],
+)
+def test_invalid_exact_plan_makes_no_api_requests(exact_run, issue, plan, expected):
+    config = Config(models=("GBT",), months={"GBT": [12]})
+    client = LeasedClient()
+    with pytest.raises(ValueError, match=expected):
+        exact_run(config, client, plan, issue=issue)
+    assert not client.reads and not client.writes
+
+
+def test_exact_schedule_clamps_declared_day_into_the_actual_month(exact_run):
+    config = Config(models=("GBT",), months={"GBT": [2]}, day=31)
+    client = LeasedClient()
+    result = exact_run(config, client, {"month_0": {"GBT": ["90001"]}}, issue=dt.date(2028, 2, 29))
+    assert result["status"] == "complete"
+    assert client.writes[0]["date"] == "2028-02-29"
+
+
+def test_exact_dependency_and_incomplete_result_leave_unverified_keys_pending(exact_run):
+    config = Config()
+    config.dependencies = {"GBT": ["LR_Base"]}
+    client = LeasedClient(
+        [
+            dict(key(config, "LR_Base", EXACT_ISSUE.isoformat(), "90001"), flag=0, q=1.0),
+            dict(key(config, "LR_Base", "2026-11-10", "90002"), flag=0, q=1.0),
+            dict(key(config, "LR_Base", EXACT_ISSUE.isoformat(), "90003"), flag=0, q=1.0),
+        ]
+    )
+
+    def partial(config, model, issue, codes, writer):
+        assert client.active
+        assert codes == ["90001", "90003"]
+        return _exact_records(config, model, issue, ["90001"], writer)
+
+    plan = {"month_0": {"GBT": ["90001", "90002", "90003"]}}
+    result = exact_run(config, client, plan, compute=partial)
+    assert result["status"] == "pending", result
+    assert [item["code"] for item in result["verified_sources"]] == ["90001"]
+    assert [item["code"] for item in result["pending"]] == ["90002", "90003"]
+    assert "Required members missing" in result["pending"][0]["reason"]
+    assert [row["code"] for row in client.writes] == ["90001"]
+    assert all(query["start_date"] == EXACT_ISSUE.isoformat() for query in client.reads)
+
+
+def test_exact_unplanned_output_never_reaches_writer(exact_run):
+    config = Config(models=("GBT",))
+    client = LeasedClient()
+
+    def escape(config, model, issue, codes, writer):
+        return _exact_records(config, model, issue, [*codes, "90002"], writer)
+
+    result = exact_run(config, client, {"month_0": {"GBT": ["90001"]}}, compute=escape)
+
+    assert result["status"] == "error", result
+    assert "escaped" in result["errors"][0]["reason"]
+    assert not client.writes and not result["verified_sources"]
+
+
+def test_exact_compute_passes_issue_and_limits_run_to_real_station_inputs(exact_run, monkeypatch):
+    import __init__ as application
+    import data_interface
+    import run_forecast as runner
+
+    class ForcingConfig(Config):
+        def get_forcing_HRU(self):
+            return "synthetic"
+
+        def get_data_dependencies(self, model_name):
+            return {"Discharge": 0, "EMCWF_Forecast": -6, "SnowMapper": 0}
+
+    class BaseData:
+        def __init__(self, station_codes):
+            assert station_codes == ["90001", "90002", "90003"]
+
+        def get_base_data(self, forcing_HRU, *, recap_weather):
+            assert forcing_HRU == "synthetic"
+            assert application.get_today() == pd.Timestamp(EXACT_ISSUE)
+            assert recap_weather == _weather_request(stations=("90001", "90002", "90003"))
+            return {
+                "temporal_data": pd.DataFrame(
+                    [
+                        dict(
+                            code=code, date=EXACT_ISSUE, discharge=3.0 if code != "90003" else None
+                        )
+                        for code in ("90001", "90002", "90003")
+                    ]
+                    + [
+                        dict(
+                            code=code,
+                            date=EXACT_ISSUE + dt.timedelta(days=6),
+                            P=20.0 if code != "90002" else None,
+                            T=10.0,
+                        )
+                        for code in ("90001", "90002", "90003")
+                    ]
+                ),
+                "static_data": pd.DataFrame({"code": ["90001", "90002", "90003"]}),
+                "offset_date_base": -6,
+                "offset_date_discharge": 0,
+            }
+
+    def run_single(
+        interface, config, model, temporal, static, offset_base, offset_discharge, **kwargs
+    ):
+        assert isinstance(interface, BaseData)
+        assert kwargs["issue_date"] == pd.Timestamp(EXACT_ISSUE)
+        assert kwargs["verify_issue_date"] is True
+        assert kwargs["station_codes"] == ["90001"]
+        assert temporal["code"].unique().tolist() == ["90001"]
+        assert static["code"].tolist() == ["90001"]
+        assert (offset_base, offset_discharge) == (-6, 0)
+        assert config.get_data_dependencies(model)["SnowMapper"] == 0
+        return _exact_records(config, model, EXACT_ISSUE, ["90001"], kwargs["forecast_writer"])
+
+    monkeypatch.setattr(data_interface, "DataInterfaceDB", BaseData)
+    monkeypatch.setattr(runner, "run_single_model", run_single)
+    original_date = application.get_today()
+    config = ForcingConfig(models=("GBT",))
+    healthy_row = dict(key(config, "GBT", EXACT_ISSUE.isoformat(), "90000"), flag=0, q=7.0)
+    client = LeasedClient([healthy_row])
+    result = exact_run(
+        config,
+        client,
+        {"month_0": {"GBT": ["90000", "90001", "90002", "90003"]}},
+        compute=None,
+        weather_request=_weather_request(stations=("90000", "90001", "90002", "90003", "90099")),
+    )
+
+    assert result["status"] == "pending", result
+    assert result["recovered"] == 1
+    assert client.rows[key_tuple(healthy_row)] == healthy_row
+    assert {key["code"] for key in result["pending"]} == {"90002", "90003"}
+    assert application.get_today() == original_date
+
+
+@pytest.mark.parametrize("weather_request", [None, _weather_request(dt.date(2026, 12, 9))])
+def test_builtin_exact_recovery_requires_same_issue_weather_before_api(exact_run, weather_request):
+    config = Config(models=("GBT",))
+    client = LeasedClient()
+    with pytest.raises(ValueError, match="weather request for the same issue"):
+        exact_run(
+            config,
+            client,
+            {"month_0": {"GBT": ["90001"]}},
+            compute=None,
+            weather_request=weather_request,
+        )
+    assert not client.reads and not client.writes
+
+
+def test_builtin_exact_recovery_keeps_weather_refusal_pending(exact_run, monkeypatch):
+    import data_interface
+    import run_forecast as runner
+
+    class ForcingConfig(Config):
+        def get_forcing_HRU(self):
+            return "synthetic"
+
+    class BaseData:
+        def __init__(self, station_codes):
+            assert station_codes == ["90001"]
+
+        def get_base_data(self, forcing_HRU, *, recap_weather):
+            assert recap_weather == _weather_request(stations=("90001",))
+            raise WeatherNotReady("different generation")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Model ran after its actual weather reader refused readiness")
+
+    monkeypatch.setattr(data_interface, "DataInterfaceDB", BaseData)
+    monkeypatch.setattr(runner, "run_single_model", forbidden)
+    client = LeasedClient()
+    result = exact_run(
+        ForcingConfig(models=("GBT",)),
+        client,
+        {"month_0": {"GBT": ["90001"]}},
+        compute=None,
+        weather_request=_weather_request(),
+    )
+    assert result["status"] == "pending"
+    assert result["pending"][0]["reason"] == "Verified weather unavailable"
+    assert not result["errors"] and not client.writes
+
+
+def test_exact_returns_only_sources_that_pass_readback(exact_run):
+    config = Config()
+    client = LeasedClient()
+    client.corrupt_model = "GBT"
+
+    result = exact_run(config, client, {"month_0": {"GBT": ["90001"], "LR_Base": ["90001"]}})
+
+    assert result["status"] == "error"
+    assert result["recovered"] == 1
+    assert [item["member"] for item in result["verified_sources"]] == ["LR_Base"]
+    assert result["errors"][0]["member"] == "GBT"
+    assert "read-back" in result["errors"][0]["reason"]
+
+
+def test_exact_protects_existing_forecast_that_arrives_during_compute(exact_run):
+    config = Config(models=("GBT",))
+    client = LeasedClient()
+    current = dict(key(config, "GBT", EXACT_ISSUE.isoformat()), flag=0, q=99.0)
+
+    def arrives(config, model, issue, codes, writer):
+        client.rows[key_tuple(current)] = current
+        return _exact_records(config, model, issue, codes, writer)
+
+    result = exact_run(config, client, {"month_0": {"GBT": ["90001"]}}, compute=arrives)
+
+    assert result["status"] == "complete"
+    assert result["protected"] == 1
+    assert not client.writes
+    assert client.rows[key_tuple(current)]["q"] == 99.0

@@ -55,6 +55,7 @@ import glob
 import json
 import os
 import sys
+from contextlib import nullcontext
 
 import pandas as pd
 import pytorch_lightning as pl
@@ -127,6 +128,12 @@ sys.path.append(forecast_dir)
 # Import the setup_library module from the iEasyHydroForecast package
 import forecast_library as fl
 import setup_library as sl
+from forecast_write_lease import forecast_write_lease
+from recap_weather_state import (
+    WeatherReadRequest,
+    configured_ml_weather_backend,
+    requested_weather_issue,
+)
 
 
 # --------------------------------------------------------------------
@@ -601,8 +608,10 @@ def make_ml_forecast():
     print("--------------------------------------------------------------------")
     print("Starting make_forecast.py")
     # Load the environment variables
+    recap_weather_issue_arg = os.getenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE")
     sl.load_environment()
-    forecast_date = pd.Timestamp(datetime.datetime.now().date())
+    recap_issue = requested_weather_issue(recap_weather_issue_arg)
+    forecast_date = pd.Timestamp(recap_issue or datetime.datetime.now().date())
 
     # --------------------------------------------------------------------
     # DEFINE WHICH MODEL TO USE
@@ -703,12 +712,43 @@ def make_ml_forecast():
         forecast_dates = pd.date_range(
             start=forecast_date + pd.Timedelta(days=1), periods=forecast_horizon, freq="D"
         )
-    qmapped_era5 = prepare_forcing_data(
-        intermediate_data_path=intermediate_data_path,
-        path_to_qmapped_era5=PATH_TO_QMAPPED_ERA5,
-        hru_ml_models=HRU_ML_MODELS,
-        forecast_dates=forecast_dates,
+    weather_request = None
+    if recap_issue is not None:
+        required_lead = forecast_horizon - (forecast_dates is not None)
+        weather_request = WeatherReadRequest(
+            recap_issue,
+            recap_issue - datetime.timedelta(days=1),
+            recap_issue + datetime.timedelta(days=required_lead),
+            tuple(rivers_to_predict),
+        )
+        if os.getenv("SAPPHIRE_API_ENABLED", "true").lower() != "true":
+            PATH_TO_QMAPPED_ERA5 = os.path.join(
+                intermediate_data_path, os.environ["ieasyhydroforecast_OUTPUT_PATH_CM"]
+            )
+
+    weather_lease = (
+        weather_request.reader(
+            forecast_date.date(),
+            backend=configured_ml_weather_backend(
+                intermediate_data_path,
+                PATH_TO_QMAPPED_ERA5,
+                lambda: utils_ml_forecast.fl._get_preprocessing_client(),
+            ),
+        )
+        if weather_request
+        else nullcontext()
     )
+    with weather_lease:
+        qmapped_era5 = prepare_forcing_data(
+            intermediate_data_path=intermediate_data_path,
+            path_to_qmapped_era5=PATH_TO_QMAPPED_ERA5,
+            hru_ml_models=HRU_ML_MODELS,
+            forecast_dates=forecast_dates,
+        )
+        if weather_request is not None:
+            weather_request.verify_snapshot(
+                qmapped_era5, last_day=recap_issue + datetime.timedelta(days=forecast_horizon)
+            )
 
     static_features = prepare_static_data(PATH_TO_STATIC_FEATURES)
 
@@ -952,32 +992,33 @@ def make_ml_forecast():
     # --------------------------------------------------------------------
     # SAVE FORECAST
     # --------------------------------------------------------------------
-    if PREDICTION_MODE == "PENTAD":
-        # first save the latest forecast
-        forecast_today_path = os.path.join(
-            OUTPUT_PATH_DISCHARGE, f"pentad_{MODEL_TO_USE}_forecast_latest.csv"
-        )
-        # Create the directory if it doesn't exist
-        if not os.path.exists(OUTPUT_PATH_DISCHARGE):
-            os.makedirs(OUTPUT_PATH_DISCHARGE)
-        forecast.to_csv(forecast_today_path, index=False)
-        # Append the new forecast to the existing forecast file
-        # Pass forecast as api_data for operational mode (today's forecasts only)
-        api_write_ok = write_pentad_forecast(
-            OUTPUT_PATH_DISCHARGE, MODEL_TO_USE, forecast, api_data=forecast
-        )
-    else:
-        forecast_today_path = os.path.join(
-            OUTPUT_PATH_DISCHARGE, f"decad_{MODEL_TO_USE}_forecast_latest.csv"
-        )
-        # Create the directory if it doesn't exist
-        if not os.path.exists(OUTPUT_PATH_DISCHARGE):
-            os.makedirs(OUTPUT_PATH_DISCHARGE)
-        forecast.to_csv(forecast_today_path, index=False)
-        # Pass forecast as api_data for operational mode (today's forecasts only)
-        api_write_ok = write_decad_forecast(
-            OUTPUT_PATH_DISCHARGE, MODEL_TO_USE, forecast, api_data=forecast
-        )
+    with forecast_write_lease():
+        if PREDICTION_MODE == "PENTAD":
+            # first save the latest forecast
+            forecast_today_path = os.path.join(
+                OUTPUT_PATH_DISCHARGE, f"pentad_{MODEL_TO_USE}_forecast_latest.csv"
+            )
+            # Create the directory if it doesn't exist
+            if not os.path.exists(OUTPUT_PATH_DISCHARGE):
+                os.makedirs(OUTPUT_PATH_DISCHARGE)
+            forecast.to_csv(forecast_today_path, index=False)
+            # Append the new forecast to the existing forecast file
+            # Pass forecast as api_data for operational mode (today's forecasts only)
+            api_write_ok = write_pentad_forecast(
+                OUTPUT_PATH_DISCHARGE, MODEL_TO_USE, forecast, api_data=forecast
+            )
+        else:
+            forecast_today_path = os.path.join(
+                OUTPUT_PATH_DISCHARGE, f"decad_{MODEL_TO_USE}_forecast_latest.csv"
+            )
+            # Create the directory if it doesn't exist
+            if not os.path.exists(OUTPUT_PATH_DISCHARGE):
+                os.makedirs(OUTPUT_PATH_DISCHARGE)
+            forecast.to_csv(forecast_today_path, index=False)
+            # Pass forecast as api_data for operational mode (today's forecasts only)
+            api_write_ok = write_decad_forecast(
+                OUTPUT_PATH_DISCHARGE, MODEL_TO_USE, forecast, api_data=forecast
+            )
 
     logger.info("Forecast saved successfully. Exiting make_forecast.py\n")
     logger.info("--------------------------------------------------------------------")

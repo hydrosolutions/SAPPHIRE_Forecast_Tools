@@ -109,6 +109,12 @@ sys.path.append(forecast_dir)
 # Import the setup_library module from the iEasyHydroForecast package
 import forecast_library as fl
 import setup_library as sl
+from recap_weather_state import (
+    WeatherNotReady,
+    WeatherReadRequest,
+    configured_ml_weather_backend,
+    requested_weather_issue,
+)
 
 # ─── Recovery compute-only mode (P1b) ────────────────────────────────────────
 # Private env-var marker.  When set by compute_recovery_unit() in
@@ -118,6 +124,8 @@ import setup_library as sl
 # byte-equivalent to before this code existed.
 _RECOVERY_COMPUTE_REQUEST_ENV = "_SAPPHIRE_RECOVERY_COMPUTE_REQUEST_PATH"
 _RECOVERY_COMPUTE_RESPONSE_ENV = "_SAPPHIRE_RECOVERY_COMPUTE_RESPONSE_PATH"
+# Coordinated with compute_recovery_unit() in recalculate_nan_forecasts.py.
+_RECOVERY_INPUTS_PENDING_EXIT = 3
 
 # All 19 quantile columns produced by BaseDartsDLPredictor.create_prediction_df.
 _RECOVERY_19_Q_COLS = (
@@ -165,6 +173,11 @@ def _run_recovery_compute(
     req_model = request.get("model")
     req_code = str(request.get("source_code", ""))
     req_issue = request.get("issue_date")
+    same_day_weather = request.get("same_day_weather", False)
+    if type(same_day_weather) is not bool:
+        logger.error("Recovery compute: same_day_weather must be a boolean")
+        return 2
+    incomplete_inputs = _RECOVERY_INPUTS_PENDING_EXIT if same_day_weather else 2
 
     if not invocation_id or not req_model or not req_code or not req_issue:
         logger.error("Recovery compute: request missing required fields")
@@ -232,7 +245,7 @@ def _run_recovery_compute(
             required_history,
             req_code,
         )
-        return 2
+        return incomplete_inputs
 
     # Observations must be consecutive day-by-day and end exactly at issue_date.
     diffs = disc_code["date"].diff().iloc[1:]
@@ -240,14 +253,14 @@ def _run_recovery_compute(
         logger.error(
             "Recovery compute: non-consecutive dates in source history for code %s", req_code
         )
-        return 2
+        return incomplete_inputs
     if disc_code["date"].iloc[-1] != issue_ts:
         logger.error(
             "Recovery compute: source history ends at %s, not issue_date %s",
             disc_code["date"].iloc[-1],
             req_issue,
         )
-        return 2
+        return incomplete_inputs
 
     # Discharge values must be finite for all required history rows.
     _disc_vals = pd.to_numeric(disc_code["discharge"], errors="coerce")
@@ -255,7 +268,7 @@ def _run_recovery_compute(
         logger.error(
             "Recovery compute: non-finite discharge values in source history for code %s", req_code
         )
-        return 2
+        return incomplete_inputs
 
     # Covariates must cover obs_start through issue_date + max(11, ocl).
     cov_end_offset = max(11, ocl)
@@ -269,7 +282,7 @@ def _run_recovery_compute(
 
     if era_code.empty:
         logger.error("Recovery compute: no covariate rows for code %s in required range", req_code)
-        return 2
+        return incomplete_inputs
 
     era_code = era_code.sort_values("date").reset_index(drop=True)
 
@@ -283,19 +296,19 @@ def _run_recovery_compute(
             era_code["date"].iloc[0],
             obs_start,
         )
-        return 2
+        return incomplete_inputs
     if len(era_code) > 1:
         _cov_diffs = era_code["date"].diff().iloc[1:]
         if not (_cov_diffs == pd.Timedelta(days=1)).all():
             logger.error("Recovery compute: covariate grid has interior gaps for code %s", req_code)
-            return 2
+            return incomplete_inputs
     if era_code["date"].iloc[-1] < cov_end_ts:
         logger.error(
             "Recovery compute: covariate coverage ends at %s, need through %s",
             era_code["date"].iloc[-1],
             cov_end_ts,
         )
-        return 2
+        return incomplete_inputs
 
     fut_cols = getattr(predictor, "future_covariates_cols", ["P", "T", "PET", "daylight_hours"])
     for fc in fut_cols:
@@ -307,7 +320,7 @@ def _run_recovery_compute(
             logger.error(
                 "Recovery compute: covariate %s has non-finite values through forecast horizon", fc
             )
-            return 2
+            return incomplete_inputs
 
     # Single predict() call at ONE origin.
     try:
@@ -495,6 +508,7 @@ class LossLogger(Callback):
 # MAIN FUNCTION
 # --------------------------------------------------------------------
 def main():
+    recap_weather_issue_arg = os.getenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE")
     # --------------------------------------------------------------------
     # DEFINE WHICH MODEL TO USE
     # --------------------------------------------------------------------
@@ -520,6 +534,7 @@ def main():
     _rc_req_path = (_rc_req_raw or "").strip()
     _rc_resp_path = (_rc_resp_raw or "").strip()
     _recovery_mode = False
+    _same_day_weather = False
     _recovery_request: dict | None = None
     _recovery_deadline: datetime.datetime | None = None
 
@@ -553,6 +568,16 @@ def main():
                 type(_recovery_request).__name__,
             )
             sys.exit(2)
+        _same_day_weather = _recovery_request.get("same_day_weather", False)
+        if type(_same_day_weather) is not bool:
+            logger.error("Recovery compute: same_day_weather must be a boolean")
+            sys.exit(2)
+        if _same_day_weather:
+            try:
+                _same_day_issue = datetime.date.fromisoformat(_recovery_request["issue_date"])
+            except (KeyError, TypeError, ValueError):
+                logger.error("Recovery compute: same-day recovery requires a valid issue date")
+                sys.exit(2)
         _req_model = _recovery_request.get("model")
         if _req_model != MODEL_TO_USE:
             logger.error(
@@ -747,11 +772,69 @@ def main():
     csv_path_t = os.path.join(PATH_ERA5_REANALYSIS, f"{HRU_ML_MODELS}_T_reanalysis.csv")
     csv_path_p = os.path.join(PATH_ERA5_REANALYSIS, f"{HRU_ML_MODELS}_P_reanalysis.csv")
 
-    era5_data_transformed = read_meteo_data_combined(
-        site_codes=[str(c) for c in rivers_to_predict],
-        csv_path_t=csv_path_t,
-        csv_path_p=csv_path_p,
+    weather_options = {}
+    if (
+        _same_day_weather
+        and os.getenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true").lower() == "true"
+    ):
+        weather_options["forecast_dates"] = pd.date_range(
+            pd.Timestamp(_same_day_issue) + pd.Timedelta(days=1), periods=11, freq="D"
+        )
+    weather_request = None
+    if _same_day_weather:
+        recap_issue = requested_weather_issue(recap_weather_issue_arg, _same_day_issue)
+        if recap_issue is not None:
+            weather_request = WeatherReadRequest(
+                recap_issue,
+                recap_issue - datetime.timedelta(days=1),
+                recap_issue + datetime.timedelta(days=10 if weather_options else 11),
+                tuple(rivers_to_predict),
+            )
+            if os.getenv("SAPPHIRE_API_ENABLED", "true").lower() != "true":
+                control_member_path = os.path.join(
+                    intermediate_data_path, os.environ["ieasyhydroforecast_OUTPUT_PATH_CM"]
+                )
+                csv_path_t = os.path.join(
+                    control_member_path, f"{HRU_ML_MODELS}_T_control_member.csv"
+                )
+                csv_path_p = os.path.join(
+                    control_member_path, f"{HRU_ML_MODELS}_P_control_member.csv"
+                )
+    weather_lease = (
+        weather_request.reader(
+            _same_day_issue,
+            backend=configured_ml_weather_backend(
+                intermediate_data_path,
+                os.path.dirname(csv_path_t),
+                lambda: utils_ml_forecast.fl._get_preprocessing_client(),
+            ),
+        )
+        if weather_request
+        else contextlib.nullcontext()
     )
+    weather_codes = (
+        [str(_recovery_request["source_code"])]
+        if weather_request is not None
+        else [str(code) for code in rivers_to_predict]
+    )
+    try:
+        with weather_lease:
+            era5_data_transformed = read_meteo_data_combined(
+                site_codes=weather_codes,
+                csv_path_t=csv_path_t,
+                csv_path_p=csv_path_p,
+                **weather_options,
+            )
+            if weather_request is not None:
+                weather_request.verify_snapshot(
+                    era5_data_transformed,
+                    last_day=_same_day_issue + datetime.timedelta(days=11),
+                )
+    except WeatherNotReady:
+        if weather_request is None:
+            raise
+        logger.info("Recovery compute: Recap weather is pending for %s", _same_day_issue)
+        sys.exit(_RECOVERY_INPUTS_PENDING_EXIT)
 
     # check if the start and end date is in the era5 data
     # Recovery mode defers all forcing coverage checks to _run_recovery_compute,
@@ -811,13 +894,27 @@ def main():
         os.getenv("ieasyhydroforecast_forcing_gap_fill_recent_day_threshold", 7)
     )
     FORCING_GAP_LIMIT_PAST = int(os.getenv("ieasyhydroforecast_forcing_gap_limit_past", 3))
-    era5_data_transformed = utils_ml_forecast.fill_forcing_gaps(
-        era5_data_transformed,
-        reference_date=pd.to_datetime(era5_data_transformed["date"]).max(),
-        recent_day_threshold=FORCING_GAP_RECENT_THRESHOLD,
-        gap_limit_recent=FORCING_GAP_LIMIT_PAST,  # lenient everywhere
-        gap_limit_past=FORCING_GAP_LIMIT_PAST,
-    )
+    reference_date = pd.to_datetime(era5_data_transformed["date"]).max()
+    forcing_to_fill = era5_data_transformed
+    if _same_day_weather:
+        # The operational final-day rule above is the only fill allowed in
+        # the deferred forecast window. Preserve the existing historical fill.
+        reference_date = pd.Timestamp(_same_day_issue)
+        history_mask = pd.to_datetime(era5_data_transformed["date"]) <= reference_date
+        forcing_to_fill = era5_data_transformed.loc[history_mask]
+    if not _same_day_weather or not forcing_to_fill.empty:
+        filled_forcing = utils_ml_forecast.fill_forcing_gaps(
+            forcing_to_fill,
+            reference_date=reference_date,
+            recent_day_threshold=FORCING_GAP_RECENT_THRESHOLD,
+            gap_limit_recent=FORCING_GAP_LIMIT_PAST,  # lenient everywhere
+            gap_limit_past=FORCING_GAP_LIMIT_PAST,
+        )
+        era5_data_transformed = (
+            pd.concat([filled_forcing, era5_data_transformed.loc[~history_mask]], ignore_index=True)
+            if _same_day_weather
+            else filled_forcing
+        )
 
     # --------------------------------------------------------------------
     # Calculate PET Oudin and Daylight Hours

@@ -5,6 +5,7 @@
 
 import os
 import sys
+from dataclasses import replace
 from time import time
 from typing import Any
 
@@ -24,6 +25,12 @@ sys.path.append(forecast_dir)
 
 import setup_library as sl
 from forecast_day_imputation import final_forecast_day_updates
+from recap_weather_state import (
+    DEFAULT_WEATHER_API_URL,
+    WeatherReadRequest,
+    api_weather_backend,
+    csv_weather_backend,
+)
 
 # The long-term snow features can use runoff ten days after the forecast date.
 SNOW_FORECAST_LEAD_DAYS = 10
@@ -76,7 +83,7 @@ def _api_client(client_type):
         if client_type == "preprocessing"
         else SapphirePostprocessingClient
     )
-    url = os.getenv("SAPPHIRE_API_URL", "http://localhost:8000")
+    url = os.getenv("SAPPHIRE_API_URL", DEFAULT_WEATHER_API_URL)
     logger.info(f"Long-term {client_type} reads use configured API: {url}")
     return cls(base_url=url)
 
@@ -276,7 +283,13 @@ class DataInterfaceDB:
     # ─────────────────────────────────────────────────────────────
     # BASE DATA ASSEMBLY
     # ─────────────────────────────────────────────────────────────
-    def get_base_data(self, forcing_HRU: str, start_date: str | None = None) -> dict[str, Any]:
+    def get_base_data(
+        self,
+        forcing_HRU: str,
+        start_date: str | None = None,
+        *,
+        recap_weather: WeatherReadRequest | None = None,
+    ) -> dict[str, Any]:
         """
         Retrieve the base dataset for long-term forecasting.
 
@@ -291,7 +304,18 @@ class DataInterfaceDB:
         max_date_discharge = discharge[discharge["discharge"].notna()]["date"].max()
 
         # Load forcing data from database
-        forcing_data = self._load_forcing_data(HRU=forcing_HRU)
+        if recap_weather is None:
+            forcing_data = self._load_forcing_data(HRU=forcing_HRU)
+        else:
+            if recap_weather.station_codes is None:
+                if not self.station_codes:
+                    raise ValueError("Explicit Recap inputs require the forecast station scope")
+                recap_weather = replace(recap_weather, station_codes=tuple(self.station_codes))
+            with recap_weather.reader(
+                today.date(), backend=api_weather_backend(self.client.base_url)
+            ):
+                forcing_data = self._load_forcing_data(HRU=forcing_HRU)
+                recap_weather.verify_snapshot(forcing_data)
 
         # Merge discharge and forcing
         temporal_data = pd.merge(discharge, forcing_data, on=["date", "code"], how="outer")
@@ -420,7 +444,7 @@ class DataInterface:
             "This method is not implemented in DataInterface. Use DataInterfaceDB instead."
         )
 
-    def _load_forcing_data(self, HRU: str):
+    def _load_forcing_data(self, HRU: str, *, recap_weather: WeatherReadRequest | None = None):
         """
         Load in the forcing file:
         Names:
@@ -475,6 +499,8 @@ class DataInterface:
         operational_merged = pd.merge(
             operational_dfs["P"], operational_dfs["T"], on=["date", "code"], how="inner"
         )
+        if recap_weather is not None:
+            recap_weather.verify_snapshot(operational_merged)
 
         # Combine hindcast and operational data
         combined_df = pd.concat([hindcast_merged, operational_merged], ignore_index=True)
@@ -490,7 +516,13 @@ class DataInterface:
 
         return combined_df
 
-    def get_base_data(self, forcing_HRU: str, start_date: str | None = None) -> dict[str, Any]:
+    def get_base_data(
+        self,
+        forcing_HRU: str,
+        start_date: str | None = None,
+        *,
+        recap_weather: WeatherReadRequest | None = None,
+    ) -> dict[str, Any]:
         """
         Retrieve the base dataset for long-term forecasting.
 
@@ -507,7 +539,17 @@ class DataInterface:
         max_date_discharge = discharge["date"].max()
         discharge["code"] = discharge["code"].astype(int)
 
-        forcing_data = self._load_forcing_data(HRU=forcing_HRU)
+        if recap_weather is None:
+            forcing_data = self._load_forcing_data(HRU=forcing_HRU)
+        else:
+            if recap_weather.station_codes is None:
+                raise ValueError("Explicit Recap inputs require the forecast station scope")
+            backend = csv_weather_backend(
+                os.environ["ieasyforecast_intermediate_data_path"],
+                self.PATH_OPERATIONAL_CONTROL_MEMBER,
+            )
+            with recap_weather.reader(today.date(), backend=backend):
+                forcing_data = self._load_forcing_data(HRU=forcing_HRU, recap_weather=recap_weather)
 
         # Use outer merge to ensure all dates from both datasets are included
         temporal_data = pd.merge(discharge, forcing_data, on=["date", "code"], how="outer")

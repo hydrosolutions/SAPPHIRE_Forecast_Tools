@@ -69,6 +69,7 @@ from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
 
 import dg_utils
+import numpy as np
 import pandas as pd
 import requests
 
@@ -108,6 +109,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from recap_weather_state import coordinated_weather_write
 
 # Set up logging
 # Configure the logging level and formatter
@@ -786,6 +788,37 @@ def _parse_ensemble_hru_list(raw_value: str | None) -> list[str]:
 # --------------------------------------------------------------------
 # MAIN
 # --------------------------------------------------------------------
+
+
+def map_staged_recap_weather(frame, parameter_path, parameter_hru, *, ensemble=False):
+    """Apply existing quantile mapping to staged Recap data without filling any gaps."""
+    frame = frame.copy()
+    frame["code"] = frame["code"].astype(str)
+    key_columns = ["date", "code", "ensemble_member"] if ensemble else ["date", "code"]
+    for variable in ("P", "T"):
+        values = pd.to_numeric(frame[variable], errors="raise").astype(float)
+        frame[variable] = values.where(np.isfinite(values))
+
+    if os.path.exists(parameter_path):
+        parameters = [
+            pd.read_csv(
+                os.path.join(parameter_path, f"HRU{parameter_hru}_{variable}_params.csv"),
+                dtype={"code": str},
+            )
+            for variable in ("P", "T")
+        ]
+        mapped = dg_utils.do_quantile_mapping(frame, *parameters, ensemble=ensemble)
+    else:
+        mapped = tuple(frame[[*key_columns, variable]].copy() for variable in ("P", "T"))
+
+    for variable, result in zip(("P", "T"), mapped, strict=True):
+        missing = frame[variable].isna().to_numpy()
+        result.loc[missing, variable] = np.nan
+        if not np.isfinite(result.loc[~missing, variable]).all():
+            raise ValueError("Quantile mapping dropped a finite Recap weather value")
+    return mapped
+
+
 def main(forecast_date=None):
     # --------------------------------------------------------------------
     # SETUP ENVIRONMENT
@@ -803,6 +836,11 @@ def main(forecast_date=None):
         sys.exit(1)
     else:
         API_KEY = os.getenv("ieasyhydroforecast_API_KEY_GATEAWAY")
+    with coordinated_weather_write():
+        return _run_quantile_mapping(API_KEY, forecast_date)
+
+
+def _run_quantile_mapping(API_KEY, forecast_date):
     # output_path for control member and ensemble
     OUTPUT_PATH_CM = os.path.join(
         os.getenv("ieasyforecast_intermediate_data_path"),

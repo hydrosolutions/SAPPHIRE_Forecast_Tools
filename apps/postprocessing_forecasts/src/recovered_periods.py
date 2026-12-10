@@ -229,6 +229,234 @@ def _repair(config, issue, code, models, forecast_date, client, deadline):
             raise RuntimeError("Ensemble composition read-back mismatch")
 
 
+def _read_exact_member(client, config, issue, code, model, deadline):
+    """Return an exact, usable aggregate or None for incomplete source data."""
+    _check_deadline(deadline)
+    if model == "LR":
+        status, raw, reason = data_reader.read_lr_forecasts_for_recovery(
+            client, [code], config.name, issue, issue, issue, total_deadline=deadline
+        )
+    else:
+        status, raw, reason = data_reader.read_day_forecasts_for_recovery(
+            client, [code], model, issue, issue, issue, total_deadline=deadline
+        )
+    if status not in (data_reader.RECOVERY_STATUS_COMPLETE, data_reader.RECOVERY_STATUS_EMPTY):
+        raise RuntimeError(f"{model} source read blocked: {reason}")
+    if raw is None:
+        raise RuntimeError(f"{model} source response missing")
+    if raw.empty:
+        return None
+
+    if model == "LR":
+        frame, _ = data_reader._normalize_lr_forecasts(raw, config.name)
+        if len(frame) != 1:
+            return None
+        median = frame.iloc[0]["forecasted_discharge"]
+        if pd.isna(median) or not math.isfinite(float(median)):
+            return None
+    else:
+        targets = pd.date_range(pd.Timestamp(issue) + dt.timedelta(days=1), periods=11)
+        if (
+            len(raw) != len(targets)
+            or set(pd.to_datetime(raw["target"])) != set(targets)
+            or not raw["flag"].isin((0, 4)).all()
+            or not raw.apply(_finite, axis=1).all()
+        ):
+            return None
+        frame = data_reader._normalize_ml_forecasts(raw, model, config.name)
+        if len(frame) != 1 or not _finite(frame.iloc[0]):
+            return None
+
+    frame = frame.copy()
+    frame["model_short"] = frame["model_short"].str.upper()
+    row = frame.iloc[0]
+    if row["code"] != code or row["date"] != pd.Timestamp(issue) or row["model_short"] != model:
+        raise RuntimeError("Exact source escaped the planned issue, station or model")
+    return frame
+
+
+def _exact_destination(frame, model, expected, allow_empty):
+    if frame.empty:
+        return "writable"
+    row = frame.iloc[0]
+    if _finite(row) and (model not in ("NE", "EM") or _members(row["composition"]) == expected):
+        return "healthy"
+    if allow_empty and row[list(VALUES)].isna().all() and not _members(row["composition"]):
+        return "writable"
+    return "protected"
+
+
+def _build_exact_product(config, issue, code, model, members, deadline):
+    """Apply the standard aggregation rules to the complete planned source set."""
+    if model == "NE":
+        members = config.neural_ensemble_func(members)
+    elif model == "EM":
+        _check_deadline(deadline)
+        skills = data_reader._read_skill_metrics_api(config.name, codes=[code], strict=True)
+        if skills is None:
+            raise RuntimeError("Skill read failed")
+        if skills.empty:
+            return None
+        skills = skills.copy()
+        skills["model_short"] = skills["model_short"].str.upper()
+        skills = skills.loc[
+            skills["code"].eq(code)
+            & pd.to_numeric(skills[config.period_col], errors="coerce").eq(
+                data_reader._period_in_year_for_date(issue + dt.timedelta(days=1), config.name)
+            )
+        ]
+        if skills.empty:
+            return None
+        members, _ = ensemble_calculator.create_ensemble_forecasts(
+            forecasts=members,
+            skill_stats=skills,
+            period_col=config.period_col,
+            period_in_month_col=config.period_in_month_col,
+            get_period_in_month_func=config.get_period_func,
+        )
+    return members.loc[members["model_short"].eq(model)]
+
+
+def repair_exact_issue(
+    config,
+    issue: dt.date,
+    code: str,
+    *,
+    planned_members,
+    client,
+    write_lock,
+    approved_empty_models=(),
+    budget_seconds=300,
+):
+    """Fill specifically authorized derived keys for one issue, horizon and station.
+
+    planned_members maps each required destination model to its exact source
+    membership. Individual outputs require their own DAY member only. NE can
+    use configured DAY members, and EM can also use a planned LR source. The
+    caller owns configuration, eligibility, and virtual/twin scope decisions.
+    Virtual destinations need their own verified DAY/LR keys at this stage.
+
+    The caller supplies a context manager for the shared forecast-write lock
+    (or retains that lock around this call). The client must read the same API
+    deployment used by the configured writer. All destination reads, writes,
+    and readbacks run under this lock; the API does not offer compare-and-swap.
+    """
+    if type(issue) is not dt.date or not isinstance(code, str) or not code or code.strip() != code:
+        raise ValueError("An exact issue date and station code are required")
+    boundary_checks = {
+        "pentad": data_reader._is_pentad_boundary,
+        "decad": data_reader._is_decad_boundary,
+    }
+    if config.name not in boundary_checks or not boundary_checks[config.name](issue):
+        raise ValueError("Issue is not a boundary for the requested horizon")
+    if not planned_members or not set(planned_members).issubset((*MODELS, "NE", "EM")):
+        raise ValueError("An explicit supported destination model scope is required")
+    allowed_empty = set(approved_empty_models)
+    if not allowed_empty.issubset(planned_members):
+        raise ValueError("Approved empty models must belong to the explicit destination scope")
+    planned_members = {model: set(members) for model, members in planned_members.items()}
+    for model, members in planned_members.items():
+        allowed = (*MODELS, "LR") if model == "EM" else MODELS
+        if (
+            not members
+            or not members.issubset(allowed)
+            or (model in MODELS and members != {model})
+            or (model == "EM" and len(members) < 2)
+        ):
+            raise ValueError(f"Invalid source scope for {model}")
+    if not math.isfinite(budget_seconds) or budget_seconds <= 0:
+        raise ValueError("Recovery budget must be finite and positive")
+    summary = {"status": "complete", "written": [], "healthy": [], "pending": {}, "errors": {}}
+    if (
+        os.getenv("SAPPHIRE_TEST_ENV", "").lower() == "true"
+        or os.getenv("ML_FAILED_ISSUE_RECOVERY_ENABLED", "true").lower() == "false"
+    ):
+        return {**summary, "status": "disabled"}
+
+    deadline = time.monotonic() + min(budget_seconds, 300)
+    sources = {}
+    with write_lock:
+        for model, expected in planned_members.items():
+            try:
+                existing = _read(client, config, issue, code, model, issue, deadline)
+                state = _exact_destination(existing, model, expected, model in allowed_empty)
+                if state == "healthy":
+                    summary["healthy"].append(model)
+                    continue
+                if state == "protected":
+                    summary["pending"][model] = "existing record cannot be safely replaced"
+                    continue
+
+                for member in sorted(expected):
+                    if member not in sources:
+                        try:
+                            sources[member] = _read_exact_member(
+                                client, config, issue, code, member, deadline
+                            )
+                        except Exception as error:
+                            sources[member] = error
+                    if isinstance(sources[member], Exception):
+                        raise sources[member]
+                missing = sorted(member for member in expected if sources[member] is None)
+                if missing:
+                    summary["pending"][model] = f"incomplete sources: {', '.join(missing)}"
+                    continue
+                inputs = pd.concat(
+                    [sources[member] for member in sorted(expected)], ignore_index=True
+                )
+                frame = _build_exact_product(config, issue, code, model, inputs, deadline)
+                if frame is None or frame.empty:
+                    summary["pending"][model] = "planned product or required skill unavailable"
+                    continue
+                if len(frame) != 1:
+                    raise RuntimeError("Ambiguous exact product")
+                row = frame.iloc[0]
+                if model in ("NE", "EM") and _members(row.get("composition")) != expected:
+                    summary["pending"][model] = "ensemble is missing planned members or skill"
+                    continue
+                target = issue + dt.timedelta(days=1)
+                if (
+                    row["code"] != code
+                    or row["date"] != pd.Timestamp(issue)
+                    or row["model_short"] != model
+                    or pd.to_numeric(row[config.period_in_month_col])
+                    != data_reader._period_in_month_for_date(target, config.name)
+                    or pd.to_numeric(row[config.period_col])
+                    != data_reader._period_in_year_for_date(target, config.name)
+                    or not _finite(row)
+                ):
+                    raise RuntimeError("Invalid exact product scope or values")
+
+                fresh = _read(client, config, issue, code, model, issue, deadline)
+                state = _exact_destination(fresh, model, expected, model in allowed_empty)
+                if state == "healthy":
+                    summary["healthy"].append(model)
+                    continue
+                if state == "protected":
+                    summary["pending"][model] = "destination changed before write"
+                    continue
+                _check_deadline(deadline)
+                if api_writer._write_combined_forecast_to_api(frame, config.name) is not True:
+                    raise RuntimeError("Period API writer did not confirm success")
+                persisted = _read(client, config, issue, code, model, issue, deadline)
+                if _exact_destination(persisted, model, expected, False) != "healthy" or not all(
+                    math.isclose(
+                        float(persisted.iloc[0][key]), float(row[key]), rel_tol=1e-9, abs_tol=1e-9
+                    )
+                    for key in VALUES
+                ):
+                    raise RuntimeError("Exact period read-back failed")
+                summary["written"].append(model)
+            except Exception as error:
+                summary["errors"][model] = str(error)
+
+    if summary["errors"]:
+        summary["status"] = "error"
+    elif summary["pending"]:
+        summary["status"] = "pending"
+    return summary
+
+
 def consume_pending_recoveries(
     config,
     forecast_date,

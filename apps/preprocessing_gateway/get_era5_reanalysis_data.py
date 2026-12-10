@@ -48,6 +48,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from recap_weather_state import coordinated_weather_write
 
 # Set up logging
 # Configure the logging level and formatter
@@ -93,6 +94,11 @@ def main():
     else:
         API_KEY = os.getenv("ieasyhydroforecast_API_KEY_GATEAWAY")
 
+    with coordinated_weather_write():
+        return _download_reanalysis(API_KEY)
+
+
+def _download_reanalysis(API_KEY):
     # output_path for the data from the data gateaway
     OUTPUT_PATH_DG = os.path.join(
         os.getenv("ieasyforecast_intermediate_data_path"),

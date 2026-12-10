@@ -15,16 +15,25 @@ import math
 import os
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from forecast_write_lease import ForecastWriteBusy, forecast_write_lease
+from recap_weather_state import WeatherNotReady, WeatherReadRequest, api_weather_backend
 
 
 class ComputeUnavailable(RuntimeError):
     """The existing compute subprocess could not produce a complete result."""
+
+
+class RecoveryInputsPending(RuntimeError):
+    """The same-day model cannot run until its required inputs arrive."""
+
+
+LATE_WEATHER_PENDING_EXIT = 3
 
 
 class Backend:
@@ -33,13 +42,23 @@ class Backend:
             import recalculate_nan_forecasts as module
         self.module = module
         self.allow_absent = False
+        self.same_day_weather = False
 
     def preview(self, dates, models, codes):
         options = {"allow_absent": True} if self.allow_absent else {}
+        if self.same_day_weather:
+            options["require_complete"] = True
         return self.module.preview_recovery_candidates(dates, models, codes, **options)
 
     def compute(self, candidate, timeout_seconds):
-        return self.module.compute_recovery_unit(candidate, timeout_seconds)
+        if not self.same_day_weather:
+            return self.module.compute_recovery_unit(candidate, timeout_seconds)
+        try:
+            return self.module.compute_recovery_unit(
+                {**candidate, "same_day_weather": True}, timeout_seconds
+            )
+        except self.module.RecoveryInputsPending as error:
+            raise RecoveryInputsPending(str(error)) from error
 
     def write(self, frame, model):
         return self.module._write_ml_forecast_to_api(frame, "day", model)
@@ -56,7 +75,7 @@ class Backend:
         )
 
 
-def audit_directory(value=None):
+def audit_directory(value=None, *, late_weather=False):
     configured = value or os.getenv("ML_FAILED_ISSUE_RECOVERY_AUDIT_DIR")
     if not configured:
         intermediate = os.getenv("ieasyforecast_intermediate_data_path")
@@ -66,6 +85,10 @@ def audit_directory(value=None):
     path = Path(configured).expanduser().resolve()
     if any((parent / ".git").exists() for parent in (path, *path.parents)):
         raise ValueError("Recovery audit directory must be outside a Git repository")
+    if late_weather:
+        path = path / "late_weather"
+        if path.is_symlink():
+            raise ValueError("Late-weather recovery requires a dedicated audit directory")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
@@ -252,7 +275,10 @@ def run_recovery(
     if not execute:
         summary["status"] = "error" if summary["errors"] else "preview"
         return summary
-    directory = audit_directory(audit_dir)
+    # Only the lane that started a partial write may adopt its saved artifact.
+    directory = audit_directory(
+        audit_dir, late_weather=getattr(backend, "same_day_weather", False) is True
+    )
     # Resume only interrupted writes owned by this exact audit/artifact. Healthy
     # targets must match exactly, and are never included in a resumed write.
     attempted = 0
@@ -276,6 +302,19 @@ def run_recovery(
             break
         with unit_lock(path.with_suffix(".lock")) as acquired:
             if not acquired:
+                if getattr(backend, "same_day_weather", False) is True:
+                    reconciled.add(path.stem)
+                    identity = {k: saved[k] for k in ("issue_date", "model", "code")}
+                    summary["results"].append({**identity, "status": "locked"})
+                    # Only a locked writer can determine whether mixed rows
+                    # belong to the saved attempt. API read errors still fail.
+                    summary["errors"] = [
+                        error
+                        for error in summary["errors"]
+                        if not (
+                            error.get("eligibility_blocked") is True and unit_id(error) == path.stem
+                        )
+                    ]
                 continue
             saved = json.loads(path.read_text())
             if saved.get("status") == "verified":
@@ -418,6 +457,8 @@ def run_recovery(
                         period_rebuild_pending=True,
                         pending_horizons=["pentad", "decade"],
                     )
+            except RecoveryInputsPending as error:
+                state.update(status="pending", reason=str(error))
             except ComputeUnavailable as error:
                 state.update(status="unrecoverable", error=str(error))
             except Exception as error:
@@ -601,12 +642,82 @@ def run_maintenance_recovery(
     return combined
 
 
+def run_late_weather_recovery(
+    issue_date: date,
+    models,
+    station_codes,
+    *,
+    execute=False,
+    audit_dir=None,
+    budget_seconds=300,
+    backend=None,
+):
+    """Recover canonical DAY forecasts for one explicitly deferred issue."""
+    if os.getenv("ML_FAILED_ISSUE_RECOVERY_ENABLED", "true").lower() == "false":
+        return {"status": "disabled", "results": [], "errors": []}
+    # Keep absent-unit eligibility and same-day inference local to this run.
+    backend = Backend(backend.module if backend is not None else None)
+    backend.allow_absent = True
+    backend.same_day_weather = True
+    result = run_recovery(
+        [issue_date.isoformat()],
+        [model.strip().upper() for model in models],
+        [code.strip() for code in station_codes],
+        execute=execute,
+        audit_dir=audit_dir,
+        budget_seconds=budget_seconds,
+        backend=backend,
+    )
+    result["issue_date"] = issue_date.isoformat()
+    if execute and result["status"] in {"complete", "empty"}:
+        statuses = [unit["status"] for unit in result["results"]]
+        if "unrecoverable" in statuses:
+            result["status"] = "error"
+        elif result.get("deferred") or {"pending", "locked"}.intersection(statuses):
+            result["status"] = "pending"
+        else:
+            result["status"] = "complete"
+        result["counts"]["pending"] = statuses.count("pending")
+    return result
+
+
+@contextmanager
+def _late_weather_write_lease(issue):
+    """Fence the accepted forcing through inference and owned-artifact resumption."""
+    from forecast_library import _get_preprocessing_client
+
+    # The exact API lane's preview rejects disabled writes. No lock is needed
+    # for these paths because they return before any candidate can be executed.
+    if (
+        os.getenv("SAPPHIRE_TEST_ENV", "").lower() == "true"
+        or os.getenv("ML_FAILED_ISSUE_RECOVERY_ENABLED", "true").lower() == "false"
+        or os.getenv("SAPPHIRE_API_ENABLED", "true").lower() != "true"
+    ):
+        yield
+        return
+
+    client = _get_preprocessing_client()
+    url = getattr(client, "base_url", None)
+    if not isinstance(url, str):
+        raise ValueError("Exact recovery needs the weather client's actual API URL")
+    impute_last_day = os.getenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true").lower() == "true"
+    request = WeatherReadRequest(
+        issue, issue - timedelta(days=1), issue + timedelta(days=10 if impute_last_day else 11)
+    )
+    with (
+        forecast_write_lease(required=True, wait=False),
+        request.reader(issue, backend=api_weather_backend(url)),
+    ):
+        yield
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     dates = parser.add_mutually_exclusive_group(required=True)
     dates.add_argument("--issue-dates", nargs="+")
     dates.add_argument("--latest", action="store_true")
     parser.add_argument("--forecast-date", type=date.fromisoformat)
+    parser.add_argument("--late-weather", action="store_true")
     parser.add_argument("--models", nargs="+", required=True)
     selector = parser.add_mutually_exclusive_group(required=True)
     selector.add_argument("--stations", nargs="+")
@@ -617,29 +728,76 @@ def main():
     args = parser.parse_args()
     if args.latest and (not args.forecast_date or not args.configured_stations):
         parser.error("--latest requires --forecast-date and --configured-stations")
+    if args.late_weather and (
+        args.latest
+        or not args.stations
+        or not args.forecast_date
+        or args.issue_dates != [args.forecast_date.isoformat()]
+    ):
+        parser.error(
+            "--late-weather requires one exact --issue-dates matching "
+            "--forecast-date, and explicit --stations"
+        )
+    if (
+        args.late_weather
+        and args.execute
+        and os.getenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE") != args.forecast_date.isoformat()
+    ):
+        parser.error(
+            "Executing --late-weather requires SAPPHIRE_RECAP_WEATHER_ISSUE_DATE "
+            "matching --forecast-date"
+        )
     backend = Backend()
     backend.module.sl.load_environment()
-    if args.latest:
-        result = run_maintenance_recovery(
-            args.forecast_date,
-            models=args.models,
-            execute=args.execute,
-            audit_dir=args.audit_dir,
-            budget_seconds=args.budget_seconds,
-            backend=backend,
-        )
+    if args.late_weather and args.execute:
+        lease = _late_weather_write_lease(args.forecast_date)
     else:
-        codes = args.stations or sorted(backend.module.get_permitted_station_codes() or [])
-        result = run_recovery(
-            args.issue_dates,
-            args.models,
-            codes,
-            execute=args.execute,
-            audit_dir=args.audit_dir,
-            budget_seconds=args.budget_seconds,
-            backend=backend,
-        )
+        lease = forecast_write_lease() if args.execute else nullcontext()
+    try:
+        with lease:
+            if args.late_weather:
+                result = run_late_weather_recovery(
+                    args.forecast_date,
+                    args.models,
+                    args.stations,
+                    execute=args.execute,
+                    audit_dir=args.audit_dir,
+                    budget_seconds=args.budget_seconds,
+                    backend=backend,
+                )
+            elif args.latest:
+                result = run_maintenance_recovery(
+                    args.forecast_date,
+                    models=args.models,
+                    execute=args.execute,
+                    audit_dir=args.audit_dir,
+                    budget_seconds=args.budget_seconds,
+                    backend=backend,
+                )
+            else:
+                codes = args.stations or sorted(backend.module.get_permitted_station_codes() or [])
+                result = run_recovery(
+                    args.issue_dates,
+                    args.models,
+                    codes,
+                    execute=args.execute,
+                    audit_dir=args.audit_dir,
+                    budget_seconds=args.budget_seconds,
+                    backend=backend,
+                )
+    except (ForecastWriteBusy, WeatherNotReady) as error:
+        if not args.late_weather:
+            raise
+        result = {
+            "status": "pending",
+            "issue_date": args.forecast_date.isoformat(),
+            "reason": str(error),
+            "results": [],
+            "errors": [],
+        }
     print(json.dumps(result, default=str))
+    if args.late_weather and result["status"] == "pending":
+        return LATE_WEATHER_PENDING_EXIT
     return 1 if result["status"] in {"error", "blocked"} else 0
 
 

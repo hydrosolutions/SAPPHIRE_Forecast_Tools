@@ -570,6 +570,7 @@ def _classify_unit_for_recovery(
     rows: pd.DataFrame,
     *,
     allow_absent=False,
+    require_complete=False,
 ) -> dict:
     """Classify one (issue_date, model, code) unit for recovery eligibility.
 
@@ -740,6 +741,17 @@ def _classify_unit_for_recovery(
     if not has_flag3:
         non3 = sorted(flags.unique().tolist())
         if all(f in (0, 1, 2, 4) for f in non3):
+            if require_complete:
+                if not flags.isin((0, 4)).all():
+                    return _blocked("protected DAY unit contains operational failure flags")
+                values = rows[list(_PERSISTED_API_FIELDS)]
+                numeric = values.apply(pd.to_numeric, errors="coerce")
+                if (
+                    set(target_strs) != set(expected_targets)
+                    or values.map(lambda v: isinstance(v, (bool, np.bool_))).any().any()
+                    or not np.isfinite(numeric.to_numpy(dtype=float, na_value=np.nan)).all()
+                ):
+                    return _blocked("protected DAY unit has missing targets or values")
             return _skipped(f"no flag-3 rows; unit carries flags {non3}")
         return _blocked(f"no flag-3 rows; unexpected flags {non3}")
 
@@ -779,6 +791,8 @@ def _classify_unit_for_recovery(
     if has_nonfinite:
         return _blocked("non-finite value in persisted quantile field(s)")
     if has_finite:
+        if require_complete:
+            return _blocked("flag-3 unit has protected values and cannot be recovered safely")
         return _skipped(
             "flag-3 rows have finite persisted values; "
             "original full quantile state unknown, not an anomaly"
@@ -831,6 +845,7 @@ def preview_recovery_candidates(
     client_factory=None,
     *,
     allow_absent=False,
+    require_complete=False,
 ) -> dict:
     """Preview recovery eligibility for flag-3 wholly-failed units. Read-only.
 
@@ -1052,6 +1067,7 @@ def preview_recovery_candidates(
                         code=code_str,
                         rows=rows,
                         allow_absent=allow_absent,
+                        require_complete=require_complete,
                     )
                 except Exception as _clf_exc:
                     blocked.append(
@@ -1078,7 +1094,10 @@ def preview_recovery_candidates(
                         }
                     )
                 elif result["status"] == "blocked":
-                    blocked.append({**entry, "reason": result["reason"]})
+                    blocked_unit = {**entry, "reason": result["reason"]}
+                    if require_complete:
+                        blocked_unit["eligibility_blocked"] = True
+                    blocked.append(blocked_unit)
                 else:
                     skipped.append({**entry, "reason": result["reason"]})
 
@@ -1125,6 +1144,10 @@ _RECOVERY_19_Q_COLS: tuple[str, ...] = (
 )
 
 
+class RecoveryInputsPending(RuntimeError):
+    """The same-day child reported incomplete weather or observed discharge."""
+
+
 def compute_recovery_unit(
     candidate: dict,
     timeout_seconds: float,
@@ -1143,7 +1166,8 @@ def compute_recovery_unit(
 
     Returns:
         pd.DataFrame with columns [date, code, forecast_date, flag, Q5..Q95]
-        on success; None if the compute failed for any reason.
+        on success; None if the compute failed. In same-day mode, raises
+        RecoveryInputsPending when the child reports incomplete forecast inputs.
     """
     if not (
         isinstance(timeout_seconds, (int, float))
@@ -1190,6 +1214,13 @@ def compute_recovery_unit(
         "issue_date": issue_date,
         "deadline_utc": deadline_utc,
     }
+
+    same_day_weather = candidate.get("same_day_weather", False)
+    if type(same_day_weather) is not bool:
+        logger.error("compute_recovery_unit: same_day_weather must be a boolean")
+        return None
+    if same_day_weather:
+        request["same_day_weather"] = True
 
     import tempfile as _tmp
 
@@ -1245,6 +1276,10 @@ def compute_recovery_unit(
                 timeout_seconds,
             )
             return None
+
+        # The child only returns 3 for missing inputs in the explicit same-day lane.
+        if same_day_weather and result.returncode == 3:
+            raise RecoveryInputsPending("Required weather or observed discharge is incomplete")
 
         if result.returncode != 0:
             logger.error(

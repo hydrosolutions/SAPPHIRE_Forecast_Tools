@@ -39,6 +39,7 @@ import datetime
 import importlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -386,6 +387,10 @@ def _run_main_in_process(
     model_available: bool = True,
     station_permitted: bool = True,
     era5_lookback_override: int | None = None,
+    observations_end_offset: int = 0,
+    use_real_weather_reader: bool = False,
+    later_unpaired_weather: bool = False,
+    weather_codes: list[str] | None = None,
 ) -> None:
     """Run hindcast_ML_models.main() in-process under controlled config.
 
@@ -418,6 +423,10 @@ def _run_main_in_process(
         era5_lookback_override: When set, use this exact number of days before
             issue_date as the ERA5 start (skips the default 70-day margin).
             Use to test exact-minimum or under-minimum ERA5 coverage in recovery mode.
+        observations_end_offset: End observed runoff this many days relative to the issue.
+        use_real_weather_reader: Combine separately mocked P/T reads with the actual helper.
+        later_unpaired_weather: Add only P on issue + 12 to test an interior weather gap.
+        weather_codes: Collect the station identifiers passed to the weather reader.
     """
     fake_predictor._icl = icl
     fake_predictor._ocl = ocl
@@ -427,7 +436,8 @@ def _run_main_in_process(
     required_history = icl + max_ws + extra_discharge_days
     cov_end_offset = covariate_end_offset if covariate_end_offset is not None else max(11, ocl)
 
-    obs = _build_discharge(code_int, issue_date, max(1, required_history))
+    observed_end = pd.Timestamp(issue_date) + pd.Timedelta(days=observations_end_offset)
+    obs = _build_discharge(code_int, observed_end.strftime("%Y-%m-%d"), max(1, required_history))
 
     if era5_lookback_override is not None:
         era5_lookback = era5_lookback_override
@@ -513,8 +523,23 @@ def _run_main_in_process(
     def fake_read_discharge():
         return obs.copy()
 
+    actual_weather_reader = hm.read_meteo_data_combined
+
     def fake_read_meteo(*args, **kwargs):
+        if weather_codes is not None:
+            weather_codes.extend(kwargs.get("site_codes", []))
+        if use_real_weather_reader:
+            return actual_weather_reader(*args, **kwargs)
         return era5.copy()
+
+    def fake_read_meteo_variable(meteo_type, **kwargs):
+        result = era5[["code", "date", meteo_type]].rename(columns={meteo_type: "value"})
+        if later_unpaired_weather and meteo_type == "P":
+            later = pd.Timestamp(issue_date) + pd.Timedelta(days=12)
+            result = pd.concat(
+                [result, pd.DataFrame({"code": [code_int], "date": [later], "value": [1.0]})]
+            )
+        return result
 
     def fake_load_env():
         pass
@@ -541,6 +566,13 @@ def _run_main_in_process(
         patch.object(hm.TSMixerPredictor, "TSMIXERPredictor", fake_predictor_factory),
         patch.object(hm.sl, "load_environment", fake_load_env),
         patch.object(hm.fl, "read_daily_discharge_data", fake_read_discharge),
+        patch.object(hm.fl, "read_meteo_data", fake_read_meteo_variable),
+        patch.object(
+            hm.utils_ml_forecast.fl,
+            "_get_preprocessing_client",
+            return_value=MagicMock(base_url=env_patch["SAPPHIRE_API_URL"]),
+            create=True,
+        ),
         patch.object(hm, "read_meteo_data_combined", fake_read_meteo),
         patch.object(hm, "_write_ml_forecast_to_api", api_write_spy),
         patch.object(hm.utils_ml_forecast, "calculate_pet_oudin", fake_pet),
@@ -2750,3 +2782,89 @@ class TestExactMinimumForcingHistory:
             f"Expected predict() called once for TiDE, got {len(predictor.predict_calls)}"
         )
         assert len(predictor.hindcast_calls) == 0
+
+
+class TestSameDayWeather:
+    @pytest.mark.parametrize(
+        ("same_day", "imputation", "later_weather", "runoff_offset", "expected"),
+        [
+            (True, "true", False, 0, 0),
+            (True, "false", False, 0, 3),
+            (True, "true", True, 0, 3),
+            (True, "true", False, -1, 3),
+            (None, "true", False, 0, 2),
+            ("true", "true", False, 0, 2),
+        ],
+    )
+    def test_exact_recovery_keeps_the_operational_final_day_gate(
+        self, tmp_path, monkeypatch, same_day, imputation, later_weather, runoff_offset, expected
+    ):
+        monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", imputation)
+        _, req_path, resp_path = _write_request(str(tmp_path), "TFT", CODE_A, ISSUE_DATE)
+        if same_day is not None:
+            with open(req_path) as stream:
+                request = json.load(stream)
+            request["same_day_weather"] = same_day
+            with open(req_path, "w") as stream:
+                json.dump(request, stream)
+
+        predictor = FakePredictor()
+
+        def run():
+            _run_main_in_process(
+                str(tmp_path),
+                "TFT",
+                ISSUE_DATE,
+                CODE_A,
+                req_path,
+                resp_path,
+                predictor,
+                covariate_end_offset=10,
+                api_write_raises=True,
+                csv_write_raises=True,
+                observations_end_offset=runoff_offset,
+                use_real_weather_reader=True,
+                later_unpaired_weather=later_weather,
+            )
+
+        if expected:
+            with pytest.raises(SystemExit) as exc:
+                run()
+            assert exc.value.code == expected
+            assert not os.path.exists(resp_path)
+            assert not predictor.predict_calls
+        else:
+            run()
+            assert os.path.exists(resp_path)
+            (call,) = predictor.predict_calls
+            assert call["n"] == 11
+            forcing = call["df_covariates"].set_index("date")
+            targets = pd.date_range(pd.Timestamp(ISSUE_DATE) + pd.Timedelta(days=1), periods=11)
+            assert forcing.index.isin(targets).sum() == 11
+            assert forcing.loc[targets[-1], ["P", "T", "PET"]].equals(
+                forcing.loc[targets[-2], ["P", "T", "PET"]]
+            )
+
+    @pytest.mark.parametrize("same_day", [False, True])
+    def test_parent_only_defers_reported_inputs_in_the_same_day_lane(self, same_day):
+        import recalculate_nan_forecasts as rnf
+
+        def fake_child(command, env, timeout):
+            with open(env["_SAPPHIRE_RECOVERY_COMPUTE_REQUEST_PATH"]) as stream:
+                request = json.load(stream)
+            assert request.get("same_day_weather", False) is same_day
+            assert ("same_day_weather" in request) is same_day
+            return subprocess.CompletedProcess(command, 3)
+
+        candidate = {
+            "issue_date": ISSUE_DATE,
+            "model": "TFT",
+            "code": CODE_A,
+            "same_day_weather": same_day,
+        }
+        with patch.object(rnf.subprocess, "run", fake_child):
+            if same_day:
+                with pytest.raises(rnf.RecoveryInputsPending):
+                    rnf.compute_recovery_unit(candidate, timeout_seconds=30)
+            else:
+                assert rnf.compute_recovery_unit(candidate, timeout_seconds=30) is None

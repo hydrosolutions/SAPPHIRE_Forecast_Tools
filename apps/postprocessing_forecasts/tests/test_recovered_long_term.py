@@ -1,16 +1,18 @@
 """Latest LT handoff tests with synthetic station identities and values only."""
 
 import copy
+import datetime as dt
 import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
 import pytest
 from long_term_recovery_io import destination_hash, identity, key_tuple
-from src.recovered_long_term import consume_handoff
+from src.recovered_long_term import consume_handoff, repair_exact_scope
 
 
 class Client:
@@ -517,3 +519,217 @@ def test_nullable_api_quantiles_use_numeric_ensemble_inputs(tmp_path, horizon, m
     assert consume_handoff(path, "2026-11-18", client) == dict(
         written=0, unchanged=2, blocked=0, errors=[]
     )
+
+
+class ExactClient(Client):
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.reads = []
+        self.lease_held = False
+
+    @contextmanager
+    def lease(self):
+        assert not self.lease_held
+        self.lease_held = True
+        try:
+            yield
+        finally:
+            self.lease_held = False
+
+    def read_long_term_forecasts(self, **query):
+        assert self.lease_held
+        assert query["start_date"] == query["end_date"]
+        self.reads.append(query)
+        return super().read_long_term_forecasts(**query)
+
+    def write_long_forecasts(self, rows):
+        assert self.lease_held
+        return super().write_long_forecasts(rows)
+
+    def read_skill_metrics(self, **query):
+        assert self.lease_held
+        return pd.DataFrame()
+
+
+@pytest.fixture
+def repair_exact(monkeypatch):
+    monkeypatch.setenv("SAPPHIRE_TEST_ENV", "false")
+    monkeypatch.setenv("SAPPHIRE_API_ENABLED", "true")
+    monkeypatch.setenv("LT_FAILED_ISSUE_RECOVERY_ENABLED", "true")
+
+    def run(client, target, plan, *, reference=None, skill_fn=skills, **kwargs):
+        issue = dt.date.fromisoformat(reference or target["date"])
+        return repair_exact_scope(
+            issue,
+            identity(target),
+            plan,
+            client,
+            write_lock=client.lease(),
+            skills_reader=skill_fn,
+            **kwargs,
+        )
+
+    return run
+
+
+def test_exact_lt_aggregates_accept_healthy_operational_raw_without_writing_old_issue(repair_exact):
+    raw = [row(), row("LR_BASE", q=14.0)]
+    old = [dict(r, date="2026-11-09", q=99.0) for r in raw]
+    client = ExactClient([*raw, *old])
+    plan = {
+        "Naive Mean": [identity(r) for r in raw],
+        "Skilled Mean": [identity(r) for r in raw],
+    }
+
+    result = repair_exact(client, raw[0], plan)
+
+    assert result["status"] == "complete", result
+    assert set(result["written"]) == {"Naive Mean", "Skilled Mean"}
+    assert len(client.writes) == 2
+    assert all(record["date"] == "2026-11-10" and record["q"] == 12.0 for record in client.writes)
+    assert all(query["start_date"] == "2026-11-10" for query in client.reads)
+    assert all(client.rows[key_tuple(r)] == r for r in [*raw, *old])
+
+    replay = repair_exact(client, raw[0], plan)
+    assert replay["status"] == "complete"
+    assert not replay["written"] and len(replay["healthy"]) == 2
+    assert len(client.writes) == 2
+
+
+def test_exact_lt_skilled_waits_in_place_for_a_full_planned_skill_set(repair_exact):
+    raw = [row(), row("LR_BASE", q=14.0)]
+    client = ExactClient(raw)
+    plan = {
+        "Naive Mean": [identity(r) for r in raw],
+        "Skilled Mean": [identity(r) for r in raw],
+    }
+
+    def one_skill(client, scope):
+        return skills(client, scope).loc[lambda df: df["model_short"].eq("GBT")]
+
+    assert repair_exact(client, raw[0], plan, skill_fn=None)["status"] == "pending"
+    partial = repair_exact(client, raw[0], plan, skill_fn=one_skill)
+    assert partial["status"] == "pending"
+    assert partial["written"] == ["Naive Mean"]
+
+    complete = repair_exact(client, raw[0], plan)
+    assert complete["status"] == "complete", complete
+    assert complete["written"] == ["Skilled Mean"]
+    assert complete["healthy"] == ["Naive Mean"]
+
+
+def test_exact_lt_new_ensembles_wait_for_all_planned_raw_models(repair_exact):
+    raw = [row(), row("LR_BASE"), row("LR_SM")]
+    client = ExactClient(raw[:2])
+    plan = {"Naive Mean": [identity(r) for r in raw]}
+    result = repair_exact(client, raw[0], plan)
+    assert result["status"] == "pending"
+    assert result["pending"] == {"Naive Mean": "incomplete planned raw inputs"}
+    assert not client.writes
+    client.rows[key_tuple(raw[-1])] = raw[-1]
+    ready = repair_exact(client, raw[0], plan)
+    assert ready["status"] == "complete", ready
+    assert len(ready["written"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("date", "2026-11-09"),
+        ("valid_to", "2026-11-29"),
+        ("code", "90002"),
+        ("horizon_value", 1),
+        ("horizon_type", "quarter"),
+        ("model_type", "Skilled Mean"),
+    ],
+)
+def test_exact_lt_rejects_sources_that_escape_requested_identity(repair_exact, field, value):
+    raw = [row(), row("LR_BASE")]
+    client = ExactClient(raw)
+    sources = [identity(raw[0]), {**identity(raw[1]), field: value}]
+    with pytest.raises(ValueError):
+        repair_exact(client, raw[0], {"Naive Mean": sources})
+    assert not client.reads and not client.writes
+
+
+def test_exact_lt_rejects_destination_from_another_issue_before_io(repair_exact):
+    raw = [row(), row("LR_BASE")]
+    client = ExactClient(raw)
+    with pytest.raises(ValueError, match="requested issue"):
+        repair_exact(
+            client, raw[0], {"Naive Mean": [identity(r) for r in raw]}, reference="2026-12-10"
+        )
+    assert not client.reads and not client.writes
+
+
+def test_exact_lt_preserves_existing_healthy_ensemble_even_with_different_membership(repair_exact):
+    raw = [row(), row("LR_BASE")]
+    old = dict(row("NAIVE_MEAN", q=99.0), composition="GBT, LR_BASE, LR_SM")
+    client = ExactClient([*raw, old])
+
+    result = repair_exact(client, raw[0], {"Naive Mean": [identity(r) for r in raw]})
+
+    assert result["status"] == "pending"
+    assert not client.writes
+    assert client.rows[key_tuple(old)] == old
+
+
+def test_exact_lt_failed_empty_ensemble_only_replaced_with_explicit_approval(repair_exact):
+    raw = [row(), row("LR_BASE")]
+    empty = identity(row("NAIVE_MEAN")) | {"flag": 2, "q_obs": 8.0}
+    client = ExactClient([*raw, empty])
+    plan = {"Naive Mean": [identity(r) for r in raw]}
+
+    assert repair_exact(client, raw[0], plan)["status"] == "pending"
+    assert not client.writes
+
+    result = repair_exact(client, raw[0], plan, approved_empty_models=["Naive Mean"])
+    assert result["status"] == "complete", result
+    assert len(client.writes) == 1
+    assert client.writes[0]["q_obs"] == 8.0
+
+
+def test_exact_quarter_requires_separately_authorized_same_issue_month_triplet(repair_exact):
+    native, monthly = quarter_rows()
+    native["flag"] = 0
+    for member in monthly:
+        member["flag"] = 0
+    monthly_keys = [identity(r) for r in monthly]
+    plan = {"Naive Mean": [identity(native), *monthly_keys], "GBT": monthly_keys}
+    client = ExactClient([native, *monthly[:2]])
+
+    with pytest.raises(ValueError, match="separate"):
+        repair_exact(client, native, plan)
+    assert not client.reads
+
+    unfilled = repair_exact(client, native, plan, authorized_monthly_sources=monthly_keys)
+    assert unfilled["status"] == "pending", unfilled
+    assert not client.writes
+
+    client.rows[key_tuple(monthly[-1])] = monthly[-1]
+    result = repair_exact(client, native, plan, authorized_monthly_sources=monthly_keys)
+    assert result["status"] == "complete", result
+    assert set(result["written"]) == {"Naive Mean", "GBT"}
+    assert len(client.writes) == 2
+    assert all(r["date"] == native["date"] and r["valid_to"] == "2026-12-31" for r in client.writes)
+
+
+def test_exact_lt_season_uses_only_explicit_native_members(repair_exact):
+    raw = [
+        row(
+            model,
+            horizon="season",
+            lead=0,
+            issue="2026-04-25",
+            start="2026-04-01",
+            end="2026-09-30",
+            q=value,
+        )
+        for model, value in (("LR_BASE", 10.0), ("LR_SM", 14.0))
+    ]
+    client = ExactClient(raw)
+    result = repair_exact(client, raw[0], {"Naive Mean": [identity(r) for r in raw]})
+    assert result["status"] == "complete", result
+    assert len(client.writes) == 1
+    assert client.writes[0]["q"] == 12.0
+    assert client.writes[0]["valid_to"] == "2026-09-30"
