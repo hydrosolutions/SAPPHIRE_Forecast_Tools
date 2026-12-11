@@ -4090,23 +4090,25 @@ def calculate_virtual_stations_data(
     discharge_col="forecasted_discharge",
     date_col="date",
     model_col="model_short",
+    *,
+    instructions=None,
 ):
-    """ """
-    # Test if we have a virtual stations file configured
-    if os.getenv("ieasyforecast_virtual_stations") is None:
-        logger.warning("No virtual stations file configured. Skipping virtual stations.")
-        return data_df
+    """Apply configured weights, using an already validated snapshot if supplied."""
+    if instructions is None:
+        # Test if we have a virtual stations file configured
+        if os.getenv("ieasyforecast_virtual_stations") is None:
+            logger.warning("No virtual stations file configured. Skipping virtual stations.")
+            return data_df
 
-    # Get configuration for virtual stations
-    with open(
-        os.path.join(
-            os.getenv("ieasyforecast_configuration_path"),
-            os.getenv("ieasyforecast_virtual_stations"),
-        )
-    ) as f:
-        json_data = json.load(f)
-        virtual_stations = json_data["virtualStations"].keys()
-        instructions = json_data["virtualStations"]
+        # Get configuration for virtual stations
+        with open(
+            os.path.join(
+                os.getenv("ieasyforecast_configuration_path"),
+                os.getenv("ieasyforecast_virtual_stations"),
+            )
+        ) as f:
+            instructions = json.load(f)["virtualStations"]
+    virtual_stations = instructions.keys()
 
     # Add the virtual stations to the data if they are not already there
     data_df = add_hydroposts(data_df, virtual_stations)
