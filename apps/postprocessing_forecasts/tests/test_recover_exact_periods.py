@@ -338,6 +338,91 @@ def weighted_sum(weights):
 
 
 @pytest.mark.parametrize("exact", ["pentad", "decad"], indirect=True)
+def test_exact_period_capabilities_keep_selected_native_and_virtual_keys(
+    exact, request, virtual_rules
+):
+    api, _ = exact
+    config = request.getfixturevalue(f"{api.horizon}_config")
+    selected = (STATION, "001", "002", "0905", "0906", "777")
+    virtual_rules(
+        {
+            "0902": weighted_sum({"001": 0.25, "002": 1.5}),
+            STATION: weighted_sum({"0902": 2, "001": 0.5}),
+            "0905": weighted_sum({"005": 1}),
+            "0906": weighted_sum({"005": 1}),
+            "unrelated": weighted_sum({"0999": 1}),
+        },
+        selected=selected,
+    )
+    day_models = {
+        "TFT": ["001", "002", "005", "0906", "0999"],
+        "TIDE": ["001", "005"],
+        "TSMIXER": [STATION, "002"],
+    }
+
+    roster = recovery.plan_exact_issue_capabilities(config, day_models)
+
+    assert roster == {
+        "001": ("TFT", "TIDE"),
+        "002": ("TFT", "TSMIXER"),
+        "0906": ("TFT",),
+        STATION: ("TFT", "TSMIXER"),
+    }
+    assert not api.requests and not api.source_requests and not api.writes
+    raw = pd.DataFrame(
+        [
+            {
+                "code": code,
+                "date": pd.Timestamp(ISSUE),
+                "model_short": model,
+                **dict.fromkeys(recovery.VALUES, 1.0),
+            }
+            for model, codes in day_models.items()
+            for code in codes
+            if code in selected
+        ]
+    )
+    weighted = sl.calculate_virtual_stations_data(raw)
+    assert roster == {
+        code: tuple(sorted(rows["model_short"]))
+        for code, rows in weighted.loc[weighted["code"].isin(selected)].groupby("code")
+    }
+    target = weighted.loc[weighted["code"] == STATION].set_index("model_short")
+    assert target.loc["TSMIXER", "forecasted_discharge"] == 1.0
+    assert target.loc["TFT", "forecasted_discharge"] == 4.0
+
+
+@pytest.mark.parametrize(
+    ("selected", "day_models", "error"),
+    [
+        (["001", STATION], {"TFT": ["1"]}, "Ambiguous padded station aliases"),
+        (["001", STATION], {"TFT": [1]}, "requires string station codes"),
+        (["001", STATION], {"TFT": ["001", "001"]}, "Duplicate station"),
+        (["001", "001"], {"TFT": ["001"]}, "station selection is inconsistent"),
+        (["001", STATION], {"ARIMA": ["001"]}, "Invalid exact DAY capability roster"),
+    ],
+)
+def test_exact_period_capabilities_reject_inconsistent_station_keys(
+    exact, virtual_rules, pentad_config, selected, day_models, error
+):
+    api, _ = exact
+    virtual_rules({STATION: weighted_sum({"001": 1})}, selected=selected)
+    with pytest.raises(ValueError, match=error):
+        recovery.plan_exact_issue_capabilities(pentad_config, day_models)
+    assert not api.requests and not api.writes
+
+
+def test_exact_period_capabilities_reject_alias_in_virtual_contributors(
+    exact, virtual_rules, pentad_config
+):
+    api, _ = exact
+    virtual_rules({STATION: weighted_sum({"1": 1})}, selected=("001", STATION))
+    with pytest.raises(ValueError, match="Ambiguous padded station aliases"):
+        recovery.plan_exact_issue_capabilities(pentad_config, {"TFT": ["001"]})
+    assert not api.requests and not api.writes
+
+
+@pytest.mark.parametrize("exact", ["pentad", "decad"], indirect=True)
 def test_virtual_members_are_weighted_before_both_ensembles(exact, virtual_rules):
     api, run = exact
     virtual_rules(
@@ -527,6 +612,75 @@ def test_virtual_fallback_requires_quantiles_for_each_lr_contributor(
     assert result["pending"] == {"EM": "incomplete sources: LR"}, result
     assert not api.writes
     assert [code for code, model in api.source_requests if model == "LR"] == [STATION, direct]
+
+
+def test_plan_uses_verified_virtual_members_and_canonical_skill_rules(
+    exact, virtual_rules, pentad_config
+):
+    api, _ = exact
+    config = replace(pentad_config, neural_ensemble_func=sl.calculate_neural_ensemble_forecast)
+    virtual_rules({STATION: weighted_sum({"001": 2})})
+    api.add_day("TFT", 3, code="001")
+    api.add_skills("TFT", "TIDE", "TSMIXER", "LR")
+    api.lr_contributors["001"] = {
+        key: value
+        for key, value in period_record("TFT", value=5).items()
+        if key in recovery.data_reader._RECOVERY_LR_REQUIRED_COLS
+    } | {"code": "001"}
+    # Availability alone does not qualify a model for a skilled ensemble.
+    api.skills[1]["nse"] = -0.1
+
+    def plan():
+        with api.lock():
+            return recovery.plan_exact_issue_members(
+                config, ISSUE, STATION, ("TFT", "TIDE"), client=api
+            )
+
+    assert plan() is None
+
+    api.add_day("TIDE", 4, code="001")
+    expected = {"TFT": ("TFT",), "TIDE": ("TIDE",), "NE": ("TFT", "TIDE")}
+    assert plan() == expected
+
+    api.lr = api.lr_contributors["001"] | {"code": STATION}
+    assert plan() == expected | {"EM": ("LR", "TFT")}
+    assert not any(model == "TSMixer" for _, model in api.source_requests)
+    assert not api.writes
+
+
+@pytest.mark.parametrize("skilled_ml", [("TFT",), ("TFT", "TIDE")])
+def test_plan_with_null_lr_keeps_individuals_ne_and_eligible_em(
+    exact, pentad_config, virtual_rules, skilled_ml
+):
+    api, run = exact
+    config = replace(pentad_config, neural_ensemble_func=sl.calculate_neural_ensemble_forecast)
+    virtual_rules({}, selected=(STATION,))
+    api.add_day("TFT", 3)
+    api.add_day("TIDE", 5)
+    api.add_skills(*skilled_ml, "LR")
+    api.lr = {
+        key: value
+        for key, value in period_record("TFT", value=None).items()
+        if key in recovery.data_reader._RECOVERY_LR_REQUIRED_COLS
+    }
+    expected = {"TFT": ("TFT",), "TIDE": ("TIDE",), "NE": ("TFT", "TIDE")}
+    if len(skilled_ml) == 2:
+        expected["EM"] = skilled_ml
+
+    with api.lock():
+        planned = recovery.plan_exact_issue_members(
+            config, ISSUE, STATION, ("TFT", "TIDE"), client=api
+        )
+
+    assert planned == expected
+    assert not api.writes
+    assert (STATION, "LR") in api.source_requests
+    result = run(planned, approved_empty_models=planned)
+    assert result["status"] == "complete", result
+    assert set(result["written"]) == set(expected)
+    if "EM" in planned:
+        assert recovery._members(api.writes[-1]["composition"]) == {"TFT", "TIDE"}
+        assert api.writes[-1]["forecasted_discharge"] == pytest.approx(4.0)
 
 
 @pytest.mark.parametrize(

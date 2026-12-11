@@ -57,7 +57,9 @@ from scr.utils_ml_forecast import (
     SAPPHIRE_API_AVAILABLE,
     _write_ml_forecast_to_api,
     canonical_ml_mode,
+    exclude_maintenance_forecast_rows,
     normalize_ml_csv_columns,
+    preserve_excluded_forecast_csv_rows,
     read_meteo_data_combined,
 )
 
@@ -109,6 +111,7 @@ sys.path.append(forecast_dir)
 # Import the setup_library module from the iEasyHydroForecast package
 import forecast_library as fl
 import setup_library as sl
+from forecast_write_lease import maintenance_excluded_issue_dates
 from recap_weather_state import (
     WeatherNotReady,
     WeatherReadRequest,
@@ -622,6 +625,7 @@ def main():
     # --------------------------------------------------------------------
     # Specify the path to the .env file
     sl.load_environment()
+    excluded_issues = frozenset() if _recovery_mode else maintenance_excluded_issue_dates()
 
     # ── Budget re-check after environment load (deadline may have passed) ──
     if (
@@ -1104,14 +1108,16 @@ def main():
 
     # --- 1. Write to SAPPHIRE API (primary path) ---
     horizon = "pentad" if gen_mode == "PENTAD" else "decade"
+    admitted = exclude_maintenance_forecast_rows(hindecast_daily_df, excluded_issues)
+    all_rows_excluded = not hindecast_daily_df.empty and admitted.empty
     api_ok = False
-    if SAPPHIRE_API_AVAILABLE:
+    if SAPPHIRE_API_AVAILABLE and not all_rows_excluded:
         try:
-            api_ok = _write_ml_forecast_to_api(hindecast_daily_df, horizon, MODEL_TO_USE)
+            api_ok = _write_ml_forecast_to_api(admitted, horizon, MODEL_TO_USE)
             if api_ok:
                 logger.info(
                     "Wrote %d hindcast rows to API for %s %s",
-                    len(hindecast_daily_df),
+                    len(admitted),
                     MODEL_TO_USE,
                     HINDCAST_MODE,
                 )
@@ -1126,16 +1132,15 @@ def main():
             logger.error("Failed to write hindcast to API: %s", e)
 
     # --- 2. Write to CSV (archive/fallback) ---
-    hindecast_daily_df = normalize_ml_csv_columns(hindecast_daily_df)
-    hindecast_daily_df.to_csv(
-        os.path.join(
-            OUTPUT_PATH_DISCHARGE,
-            f"{MODEL_TO_USE}_{gen_mode}_hindcast_daily_{start_date_string}_{end_date_string}.csv",
-        ),
-        index=False,
+    path = os.path.join(
+        OUTPUT_PATH_DISCHARGE,
+        f"{MODEL_TO_USE}_{gen_mode}_hindcast_daily_{start_date_string}_{end_date_string}.csv",
     )
+    archive = normalize_ml_csv_columns(admitted)
+    archive = preserve_excluded_forecast_csv_rows(archive, path, excluded_issues)
+    archive.to_csv(path, index=False)
 
-    if not api_ok:
+    if not api_ok and not all_rows_excluded:
         logger.error(
             "hindcast_ML_models: Hindcast data for %s/%s exists only in CSV "
             "— API write failed or unavailable; fill_ml_gaps gap detection "

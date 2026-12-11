@@ -54,8 +54,10 @@ from scr.utils_ml_forecast import (
     _read_ml_forecasts_from_api,
     _write_ml_forecast_to_api,
     canonical_ml_mode,
+    exclude_maintenance_forecast_rows,
     get_permitted_station_codes,
     normalize_ml_csv_columns,
+    preserve_excluded_forecast_csv_rows,
     read_unit_for_recovery_preview,
 )
 
@@ -71,6 +73,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from forecast_write_lease import maintenance_excluded_issue_dates
 
 
 def call_hindcast_script(
@@ -176,6 +179,7 @@ def recalculate_nan_forecasts():
     # --------------------------------------------------------------------
     # Specify the path to the .env file
     sl.load_environment()
+    excluded_issues = maintenance_excluded_issue_dates()
 
     # --------------------------------------------------------------------
     # GET THE LATEST FORECAST
@@ -287,7 +291,9 @@ def recalculate_nan_forecasts():
         forecast_code = forecast[forecast["code"] == code].copy()
 
         # check where the flag is equal to 1
-        nan_values = forecast_code[forecast_code["flag"].isin([1, 2])]
+        nan_values = exclude_maintenance_forecast_rows(
+            forecast_code[forecast_code["flag"].isin([1, 2])], excluded_issues
+        )
 
         if nan_values.shape[0] > 0:
             min_missing_date = nan_values["forecast_date"].min()
@@ -335,6 +341,9 @@ def recalculate_nan_forecasts():
         )
         return
 
+    hindcast = exclude_maintenance_forecast_rows(hindcast, excluded_issues)
+    if excluded_issues and hindcast.empty:
+        return
     if hindcast.empty or "date" not in hindcast.columns:
         logger.warning("Hindcast returned empty — skipping")
         return
@@ -457,9 +466,10 @@ def recalculate_nan_forecasts():
     # CSV write (deprecated fallback)
     csv_path = os.path.join(PATH_FORECAST, prefix + "_" + MODEL_TO_USE + "_forecast.csv")
     forecast = normalize_ml_csv_columns(forecast)
+    forecast = preserve_excluded_forecast_csv_rows(forecast, csv_path, excluded_issues)
     forecast.to_csv(csv_path, index=False)
 
-    if not api_write_ok:
+    if not api_write_ok and (not excluded_issues or replaced_rows):
         logger.warning(
             "API write unsuccessful; data persisted only in CSV: %s",
             csv_path,

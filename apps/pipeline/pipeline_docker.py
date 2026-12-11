@@ -653,7 +653,12 @@ class RecapWeatherPublicationAttempt(DockerTaskBase):
         )
 
     def _scope(self):
-        return {
+        from apps.pipeline.src.recap_deferred_issue import (
+            SCHEDULED_MORNING_ATTEMPT_PREFIX,
+            SCHEDULED_MORNING_ORIGIN,
+        )
+
+        scope = {
             "attempt_id": self.attempt_id,
             "issue_date": self.issue_date.isoformat(),
             "first_day": self.first_day.isoformat(),
@@ -662,6 +667,9 @@ class RecapWeatherPublicationAttempt(DockerTaskBase):
             "backend_identity": self.backend_identity
             or self.clone(ExternalRecapWeatherReady, attempt_id=None).validate_request(),
         }
+        if self.scheduled and self.attempt_id.startswith(SCHEDULED_MORNING_ATTEMPT_PREFIX):
+            scope["origin"] = SCHEDULED_MORNING_ORIGIN
+        return scope
 
     def read_receipt(self):
         try:
@@ -816,6 +824,412 @@ def run_staged_recap_weather(argv=None):
         os.rmdir(reservation)
 
 
+class _RecapReplayTimeout(TimeoutError):
+    """The replay container did not finish within its admitted time."""
+
+
+class _RecapReplayDeadline:
+    def run_docker_container(self, **kwargs):
+        name = f"{kwargs['container_name']}-{self.attempt_id}"
+        print(f"Starting Recap replay container with prefix {name}_attempt_", flush=True)
+        result = super().run_docker_container(**(kwargs | {"container_name": name}))
+        if result[0] is None or result[1] in (1, 124):
+            self.confirm_replay_stopped(name)
+        return result
+
+    def confirm_replay_stopped(self, name):
+        from apps.pipeline.src.recap_deferred_issue import ReplayCleanupUnconfirmed
+
+        # The ordinary runner attempts stop/remove on failures. Check the
+        # unique replay name before a subsequent writer is allowed to run.
+        try:
+            containers = docker.from_env().containers.list(all=True, filters={"name": name})
+            active = any(
+                child.name.lstrip("/").startswith(f"{name}_attempt_")
+                and child.status not in ("exited", "dead")
+                for child in containers
+            )
+        except Exception:
+            print(f"Recap replay cleanup unconfirmed for container prefix {name}_attempt_")
+            raise ReplayCleanupUnconfirmed("Unable to confirm replay container cleanup") from None
+        if active:
+            print(f"Recap replay cleanup unconfirmed for container prefix {name}_attempt_")
+            raise ReplayCleanupUnconfirmed("A replay container may still be running")
+
+    def set_replay_deadline(self, wall_deadline, seconds_left, now, monotonic):
+        self._replay_clock = monotonic
+        self._replay_deadline = monotonic() + seconds_left
+        self._replay_end = int(
+            min(wall_deadline, now() + datetime.timedelta(seconds=seconds_left)).timestamp()
+        )
+
+    def run_with_timeout(self, func, *args, **kwargs):
+        # Image checks and pulls precede container.wait(). Recalculate the
+        # allowance here so pulling an image cannot extend the execution time.
+        remaining = int(self._replay_deadline - self._replay_clock())
+        if remaining < 1:
+            raise pu.TimeoutError("Recap replay exhausted its container budget")
+        previous = self.timeout_seconds
+        try:
+            self.timeout_seconds = min(previous, remaining)
+            return super().run_with_timeout(func, *args, **kwargs)
+        finally:
+            self.timeout_seconds = previous
+
+    def replay_command(self, command, *, ml=False):
+        # A pull can also consume all the remaining time before Docker starts
+        # the command. Check the absolute deadline in the child before work.
+        script = 'end=$1; shift; current=$(date +%s) || exit 1; left=$((end-current)); [ "$left" -gt 0 ] || exit 124; '
+        script += 'exec "$@" --budget-seconds "$left"' if ml else 'exec "$@"'
+        return ["sh", "-c", script, "recap-replay", str(self._replay_end), *command]
+
+
+class _DeferredRecapWeatherAttempt(_RecapReplayDeadline, RecapWeatherPublicationAttempt):
+    def run_docker_container(self, **kwargs):
+        kwargs["command"] = self.replay_command(kwargs["command"])
+        result = super().run_docker_container(**kwargs)
+        if result[1] == 124:
+            raise _RecapReplayTimeout
+        return result
+
+
+class _DeferredRecapDayBatch(_RecapReplayDeadline, DockerTaskBase):
+    attempt_id = luigi.Parameter()
+
+    def run_batch(self, issue, model, stations):
+        day = issue.isoformat()
+        return self.run_docker_container(
+            image_name="sapphire-ml",
+            container_name="recap-day-replay",
+            volumes=setup_docker_volumes(env),
+            environment=[
+                f"ieasyhydroforecast_env_file_path={env_file_path}",
+                "IN_DOCKER=True",
+                "SAPPHIRE_DG_PROVIDER=recap",
+                "SAPPHIRE_API_ENABLED=true",
+                f"SAPPHIRE_API_URL={_RECAP_API_URL}",
+                f"SAPPHIRE_RECAP_WEATHER_ISSUE_DATE={day}",
+                f"SAPPHIRE_MODEL_TO_USE={model}",
+                "SAPPHIRE_PREDICTION_MODE=BOTH",
+            ],
+            attempt_number=1,
+            network=_RECAP_API_NETWORK,
+            command=self.replay_command(
+                [
+                    "uv",
+                    "run",
+                    "recover_failed_forecasts.py",
+                    "--late-weather",
+                    "--issue-dates",
+                    day,
+                    "--forecast-date",
+                    day,
+                    "--models",
+                    model,
+                    "--stations",
+                    *stations,
+                    "--execute",
+                ],
+                ml=True,
+            ),
+        )
+
+
+def _recap_day_result(status, logs, issue, model, stations):
+    from apps.pipeline.src.recap_deferred_issue import RecoveryResult
+
+    if status == 124:
+        return dict.fromkeys(stations, RecoveryResult.BUDGET)
+
+    envelopes = []
+    for line in logs.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and {"status", "results", "errors"} <= value.keys():
+            envelopes.append(value)
+
+    invalid = dict.fromkeys(stations, RecoveryResult.ERROR)
+    if len(envelopes) != 1:
+        return invalid
+    summary = envelopes[0]
+    day = issue.isoformat()
+    if summary.get("issue_date") != day or (status, summary["status"]) not in (
+        (0, "complete"),
+        (3, "pending"),
+        (1, "error"),
+    ):
+        return invalid
+
+    def scoped(entries):
+        if not isinstance(entries, list):
+            raise ValueError("Invalid Recap replay result list")
+        result = {}
+        for entry in entries:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("issue_date") != day
+                or entry.get("model") != model
+                or entry.get("code") not in stations
+                or entry["code"] in result
+            ):
+                raise ValueError("Recap replay result escaped or duplicated its exact scope")
+            result[entry["code"]] = entry
+        return result
+
+    try:
+        results, errors = scoped(summary["results"]), scoped(summary["errors"])
+        preview = summary.get("preview")
+        if preview is None and status == 3 and not results and not errors:
+            reason = summary.get("reason", "")
+            if isinstance(reason, str) and (
+                reason == f"Recap weather does not cover the request for {day}"
+                or reason == "Recap weather is not verified for the requested backend"
+            ):
+                return dict.fromkeys(stations, RecoveryResult.WEATHER)
+            if reason == "Another forecast writer holds the deployment lease":
+                return dict.fromkeys(stations, RecoveryResult.BUDGET)
+            return invalid
+        if not isinstance(preview, dict) or preview.get("gate_blocked", True) is not None:
+            return invalid
+        candidates, blocked, skipped = [
+            scoped(preview.get(key)) for key in ("candidates", "blocked", "skipped")
+        ]
+        if set(candidates) & set(blocked) or (set(candidates) | set(blocked)) & set(skipped):
+            return invalid
+    except (TypeError, ValueError):
+        return invalid
+
+    for station in set(stations) - set(errors):
+        row = results.get(station)
+        if row is not None:
+            after = row.get("after")
+            if (
+                row.get("status") == "verified"
+                and row.get("n_targets") == 11
+                and isinstance(after, dict)
+                and after.get("rows") == 11
+                and after.get("flag") == 4
+                and after.get("values_verified") is True
+            ):
+                invalid[station] = RecoveryResult.VERIFIED
+            elif row.get("status") in ("protected", "pending"):
+                # The ML child does not distinguish missing weather values
+                # from missing discharge inside its per-station input check.
+                invalid[station] = RecoveryResult.SOURCES
+            elif row.get("status") in ("locked", "cooldown"):
+                invalid[station] = RecoveryResult.BUDGET
+        elif station in skipped and skipped[station].get("reason") in (
+            "no flag-3 rows; unit carries flags [0]",
+            "no flag-3 rows; unit carries flags [4]",
+            "no flag-3 rows; unit carries flags [0, 4]",
+        ):
+            invalid[station] = RecoveryResult.VERIFIED
+        elif station in candidates and summary.get("deferred") is True:
+            invalid[station] = RecoveryResult.BUDGET
+    return invalid
+
+
+def _validate_scheduled_recap_day_plan(plan, destination_scope):
+    from recap_weather_state import api_weather_backend
+
+    if (
+        plan.destination_scope != destination_scope
+        or plan.timezone != "Asia/Bishkek"
+        or plan.backend_identity != api_weather_backend(_RECAP_API_URL)
+        or plan.streams != {"weather"}
+        or any(
+            unit.kind != "day"
+            or unit.model not in {"TFT", "TIDE", "TSMIXER"}
+            or not re.fullmatch(r"[0-9]+", unit.station)
+            for unit in plan.units
+        )
+    ):
+        raise ValueError("Deferred plan must match the scheduled Recap bridge and exact DAY scope")
+
+
+def dispatch_deferred_recap_day(
+    issue_date,
+    destination_scope,
+    *,
+    budget_seconds,
+    max_units,
+    now=lambda: datetime.datetime.now(datetime.UTC),
+    monotonic=time.monotonic,
+):
+    """Dispatch a registered scheduled DAY plan without altering the ordinary jobs."""
+    from apps.pipeline.src.recap_deferred_issue import (
+        DeferredIssueStore,
+        RecoveryResult,
+        RefreshResult,
+        ReplayCleanupUnconfirmed,
+    )
+
+    if not _operational_recap_weather_enabled():
+        raise ValueError("Scheduled Recap weather is not enabled for this deployment")
+
+    store = DeferredIssueStore(_recap_intermediate_path())
+    snapshot = store.inspect_scheduled(issue_date)
+    if snapshot is None:
+        return None
+    plan, _ = snapshot
+    _validate_scheduled_recap_day_plan(plan, destination_scope)
+
+    refresh_pending_reason = None
+
+    def refresh(plan, remaining):
+        nonlocal refresh_pending_reason
+        if remaining < 1:
+            refresh_pending_reason = "budget"
+            return RefreshResult.PENDING
+        attempt = _DeferredRecapWeatherAttempt(
+            issue_date=plan.issue_date,
+            first_day=plan.first_day,
+            last_day=plan.last_day,
+            streams=tuple(sorted(plan.streams)),
+            backend_identity=plan.backend_identity,
+            scheduled=True,
+            attempt_id=f"evening-{uuid4().hex}",
+            timeout_seconds=int(remaining),
+        )
+        attempt.set_replay_deadline(plan.retry_until, remaining, now, monotonic)
+        try:
+            attempt.run()
+        except ReplayCleanupUnconfirmed:
+            raise
+        except _RecapReplayTimeout:
+            refresh_pending_reason = "budget"
+            return RefreshResult.PENDING
+        except RuntimeError:
+            receipt = attempt.read_receipt()
+            if (
+                receipt is not None
+                and receipt.get("status") == "DEFERRED"
+                and receipt.get("generation", "missing") is None
+                and receipt.get("snow_failed") is True
+            ):
+                refresh_pending_reason = "weather_deferred_snow_failed"
+                return RefreshResult.PENDING
+            raise
+        receipt = attempt.read_receipt()
+        if receipt is not None and not receipt.get("snow_failed"):
+            if receipt.get("status") == "DEFERRED" and receipt.get("generation", "missing") is None:
+                return RefreshResult.PENDING
+            if receipt.get("status") == "READY":
+                ready = attempt.clone(ExternalRecapWeatherReady, attempt_id=None).ready_generation()
+                if ready is not None and ready.generation == receipt.get("generation"):
+                    return RefreshResult.READY
+        return RefreshResult.ERROR
+
+    def recover(plan, units, remaining):
+        model = units[0].model
+        selected = [unit for unit in units if unit.model == model]
+        if remaining < 1:
+            return dict.fromkeys(selected, RecoveryResult.BUDGET)
+        stations = [unit.station for unit in selected]
+        child = _DeferredRecapDayBatch(attempt_id=uuid4().hex, timeout_seconds=int(remaining))
+        child.set_replay_deadline(plan.retry_until, remaining, now, monotonic)
+        _, status, logs = child.run_batch(plan.issue_date, model, stations)
+        outcomes = _recap_day_result(status, logs, plan.issue_date, model, stations)
+        return {unit: outcomes[unit.station] for unit in selected}
+
+    result = store.dispatch_scheduled(
+        issue_date,
+        destination_scope,
+        plan.timezone,
+        refresh=refresh,
+        recover_batch=recover,
+        budget_seconds=budget_seconds,
+        max_units=max_units,
+        now=now,
+        monotonic=monotonic,
+    )
+    if refresh_pending_reason and result.status == "pending" and result.reason == "weather":
+        from dataclasses import replace
+
+        return replace(result, reason=refresh_pending_reason)
+    return result
+
+
+def run_recap_daily_maintenance(argv=None):
+    """Inspect or replay previously registered DAY plans for the daily wrapper."""
+    import argparse
+
+    from recap_weather_state import api_weather_backend
+
+    from apps.pipeline.src.recap_deferred_issue import DeferredIssueStore, ReplayCleanupUnconfirmed
+
+    parser = argparse.ArgumentParser(description=run_recap_daily_maintenance.__doc__)
+    request = parser.add_mutually_exclusive_group(required=True)
+    request.add_argument("--preflight", action="store_true")
+    request.add_argument("--dispatch", type=datetime.date.fromisoformat, metavar="ISSUE")
+    args = parser.parse_args(argv)
+
+    if not _operational_recap_weather_enabled():
+        if args.preflight:
+            print("RECAP_DAILY_V1 disabled")
+            return 0
+        print("Scheduled Recap weather is disabled for this deployment")
+        return 1
+
+    destination = api_weather_backend(_RECAP_API_URL)
+    try:
+        intermediate = _recap_intermediate_path()
+        if not os.path.isdir(intermediate):
+            raise ValueError("Missing mounted intermediate directory for deferred replay")
+        store = DeferredIssueStore(intermediate)
+        if args.preflight:
+            issue = bishkek_issue_date()
+            reserved = store.reserved_issue_dates(
+                lambda plan: _validate_scheduled_recap_day_plan(plan, destination), scheduled=True
+            )
+            days = ",".join(day.isoformat() for day in reserved) or "-"
+            print(f"RECAP_DAILY_V1 {issue.isoformat()} {days}")
+            return 0
+
+        snapshot = store.inspect_scheduled(args.dispatch)
+        if snapshot is None:
+            raise ValueError("No registered replay matches the authorized issue")
+        plan, _ = snapshot
+        _validate_scheduled_recap_day_plan(plan, destination)
+        seconds_left = (plan.retry_until - datetime.datetime.now(datetime.UTC)).total_seconds()
+        result = dispatch_deferred_recap_day(
+            args.dispatch,
+            destination,
+            budget_seconds=max(1, seconds_left),
+            max_units=len(plan.units),
+        )
+        if result is None:
+            raise ValueError("Registered replay disappeared before dispatch")
+    except ReplayCleanupUnconfirmed:
+        print("Recap replay container cleanup is still unconfirmed")
+        return 78
+    except (OSError, ValueError) as error:
+        print(
+            f"Recap daily maintenance could not validate its registered scope ({type(error).__name__})"
+        )
+        return 1
+
+    print(
+        f"Recap DAY replay for {result.issue_date}: {result.status} "
+        f"({result.reason}, {len(result.outstanding)} remaining)"
+    )
+    if result.reason in {"cleanup_unconfirmed", "locked"}:
+        return 78
+    if result.status == "pending":
+        return 75
+    if result.status == "complete":
+        return 0
+    if result.status in {"error", "expired"}:
+        # This terminal result acknowledges that dispatch no longer owns a
+        # child. Compose can return 1 without any acknowledgement from Python.
+        return 79
+    return 1
+
+
 class ExternalPreprocessingRunoff(luigi.ExternalTask):
     """
     External task that represents preprocessing runoff being done by a separate
@@ -932,9 +1346,13 @@ class RunPreprocessingGatewayWorkflow(luigi.Task):
 
     @cached_property
     def _recap_morning_attempt(self):
+        from apps.pipeline.src.recap_deferred_issue import SCHEDULED_MORNING_ATTEMPT_PREFIX
+
         request = _operational_recap_weather_request()
         if request is not None:
-            return RecapWeatherPublicationAttempt(attempt_id=f"morning-{uuid4().hex}", **request)
+            return RecapWeatherPublicationAttempt(
+                attempt_id=f"{SCHEDULED_MORNING_ATTEMPT_PREFIX}{uuid4().hex}", **request
+            )
         return None
 
     def requires(self):
@@ -2047,6 +2465,11 @@ def _common_maintenance_env():
         "IN_DOCKER=True",
     ]
     base.extend(get_docker_host_env_overrides())
+    if os.getenv("SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES"):
+        from forecast_write_lease import maintenance_excluded_issue_dates
+
+        dates = ",".join(day.isoformat() for day in sorted(maintenance_excluded_issue_dates()))
+        base.append(f"SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES={dates}")
     return base
 
 

@@ -8,12 +8,20 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 import recover_latest_forecasts as recovery
+from forecast_write_lease import ForecastWriteBusy, forecast_write_lease
 from long_term_recovery_io import key_tuple
-from recap_weather_state import WeatherNotReady, WeatherReadRequest
+from recap_weather_state import (
+    RecapWeatherState,
+    WeatherGeneration,
+    WeatherNotReady,
+    WeatherReadRequest,
+    api_weather_backend,
+)
 
 
 class Config:
@@ -39,8 +47,8 @@ class Config:
     def get_operational_issue_day(self):
         return self.day
 
-    def get_forecast_months(self, model):
-        return self.months.get(model, list(range(1, 13)))
+    def get_forecast_months(self, model_name):
+        return self.months.get(model_name, list(range(1, 13)))
 
     def get_operational_month_lead_time(self):
         return self.lead
@@ -100,7 +108,14 @@ def key(config, model="GBT", issue="2026-11-10", code="90001"):
 
 
 def run(
-    tmp_path, config, client, compute=None, reference="2026-11-18", modes=("month_0",), factory=None
+    tmp_path,
+    config,
+    client,
+    compute=None,
+    reference="2026-11-18",
+    modes=("month_0",),
+    factory=None,
+    excluded_issue_dates=(),
 ):
     path = tmp_path / "fresh.json"
     calls = []
@@ -126,6 +141,7 @@ def run(
         path,
         config_factory=factory or (lambda mode: config),
         compute=compute or calculate,
+        excluded_issue_dates=excluded_issue_dates,
     )
     return result, json.loads(path.read_text()), calls
 
@@ -148,6 +164,20 @@ def test_latest_healthy_does_not_backfill_old_gap(tmp_path):
     client = Client([dict(key(config), flag=0, q=10.0)])
     result, handoff, calls = run(tmp_path, config, client)
     assert not result["errors"] and not calls and not client.writes and handoff["scopes"] == []
+
+
+def test_latest_excludes_one_models_current_issue_without_backtracking(tmp_path):
+    config = Config(months={"LR_Base": [10]})
+    client = Client([dict(key(config), flag=1, q=10.0)])
+    client.fail_model = "GBT"
+    result, handoff, calls = run(
+        tmp_path, config, client, excluded_issue_dates=[dt.date(2026, 11, 10)]
+    )
+
+    assert result["recovered"] == 1 and not result["errors"]
+    assert calls == [("LR_Base", dt.date(2026, 10, 10), ["90001"])]
+    assert [row["date"] for row in client.writes] == ["2026-10-10"]
+    assert [scope["date"] for scope in handoff["scopes"]] == ["2026-10-10"]
 
 
 def test_existing_recovered_row_retries_pp_without_compute(tmp_path):
@@ -446,6 +476,7 @@ def test_recovery_cli_starts_in_fresh_application_process():
 
 
 EXACT_ISSUE = dt.date(2026, 12, 10)
+CLI_REFERENCE = EXACT_ISSUE + dt.timedelta(days=2)
 
 
 def _weather_request(issue=EXACT_ISSUE, *, stations=None):
@@ -500,7 +531,14 @@ def exact_run(monkeypatch):
     monkeypatch.setenv("LT_FAILED_ISSUE_RECOVERY_ENABLED", "true")
 
     def run(
-        config, client, plan, *, issue=EXACT_ISSUE, compute=_exact_records, weather_request=None
+        config,
+        client,
+        plan,
+        *,
+        issue=EXACT_ISSUE,
+        compute=_exact_records,
+        weather_request=None,
+        reference_date=None,
     ):
         return recovery.run_exact_issue(
             issue,
@@ -509,6 +547,7 @@ def exact_run(monkeypatch):
             lease=client.lease(),
             permitted_modes=["month_0", "monthly"],
             weather_request=weather_request,
+            reference_date=reference_date,
             config_factory=lambda _: config,
             compute=compute,
         )
@@ -569,6 +608,244 @@ def test_exact_schedule_clamps_declared_day_into_the_actual_month(exact_run):
     result = exact_run(config, client, {"month_0": {"GBT": ["90001"]}}, issue=dt.date(2028, 2, 29))
     assert result["status"] == "complete"
     assert client.writes[0]["date"] == "2028-02-29"
+
+
+@pytest.mark.parametrize(
+    ("reference", "issue", "day", "months"),
+    [
+        ("2026-12-05", "2026-12-05", 10, [12]),
+        ("2026-12-10", "2026-12-10", 10, [12]),
+        ("2026-12-15", "2026-12-10", 10, [12]),
+        ("2028-03-01", "2028-02-29", 31, [2]),
+    ],
+)
+def test_exact_scheduled_scope_writes_only_effective_issue(
+    exact_run, reference, issue, day, months
+):
+    config = Config(models=("GBT",), months={"GBT": months}, day=day)
+    client = LeasedClient()
+    plan = {"month_0": {"GBT": ["090001"]}}
+
+    result = exact_run(
+        config,
+        client,
+        plan,
+        issue=dt.date.fromisoformat(issue),
+        reference_date=dt.date.fromisoformat(reference),
+    )
+
+    assert result["status"] == "complete", result
+    assert [(row["date"], row["code"]) for row in client.writes] == [(issue, "90001")]
+    assert {(q["start_date"], q["end_date"], q["code"]) for q in client.reads} == {
+        (issue, issue, "90001")
+    }
+
+
+@pytest.mark.parametrize(
+    ("reference", "issue", "months"),
+    [
+        ("2026-12-04", "2026-12-04", [12]),
+        ("2026-12-16", "2026-12-10", [12]),
+        ("2026-12-08", "2026-12-10", [12]),
+        ("2026-12-12", "2026-12-12", [12]),
+        ("2026-12-10", "2026-12-10", [11]),
+    ],
+)
+def test_exact_scheduled_scope_rejects_unauthorized_date_pair(exact_run, reference, issue, months):
+    config = Config(models=("GBT",), months={"GBT": months})
+    client = LeasedClient()
+
+    with pytest.raises(ValueError, match="Requested issue is not due"):
+        exact_run(
+            config,
+            client,
+            {"month_0": {"GBT": ["90001"]}},
+            issue=dt.date.fromisoformat(issue),
+            reference_date=dt.date.fromisoformat(reference),
+        )
+
+    assert not client.reads and not client.writes
+
+
+@pytest.fixture
+def exact_cli(monkeypatch, tmp_path):
+    import data_interface
+    import lt_recovery
+    import setup_library
+
+    config = Config(models=("GBT",), months={"GBT": [12]})
+    current = dict(key(config, "GBT", EXACT_ISSUE.isoformat(), "90001"), flag=0, q=7.0)
+    client = Client([current])
+    route = "http://test.invalid:8000"
+    backend = api_weather_backend(route)
+    station_path = tmp_path / "stations.json"
+    station_path.write_text(json.dumps({"stationsID": {"090001": {}, "90002": {}, "90003": {}}}))
+    monkeypatch.setenv("SAPPHIRE_TEST_ENV", "false")
+    monkeypatch.setenv("SAPPHIRE_API_ENABLED", "true")
+    monkeypatch.setenv("SAPPHIRE_DG_PROVIDER", "recap")
+    monkeypatch.setenv("SAPPHIRE_API_URL", route)
+    monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true")
+    monkeypatch.setenv("LT_FAILED_ISSUE_RECOVERY_ENABLED", "true")
+    monkeypatch.setenv("ieasyhydroforecast_available_ML_models", "TFT")
+    monkeypatch.setenv("ieasyhydroforecast_ml_long_term_supported_modes", "month_0")
+    monkeypatch.setenv("ieasyforecast_configuration_path", str(tmp_path))
+    monkeypatch.setenv("ieasyforecast_config_file_station_selection", station_path.name)
+    monkeypatch.setenv("ieasyforecast_intermediate_data_path", str(tmp_path))
+    monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE", CLI_REFERENCE.isoformat())
+    end = CLI_REFERENCE + dt.timedelta(days=10)
+    monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_LAST_DAY", end.isoformat())
+    monkeypatch.setattr(setup_library, "load_environment", lambda: print("local config loaded"))
+    monkeypatch.setattr(lt_recovery, "_default_config_factory", lambda mode: config)
+    monkeypatch.setattr(lt_recovery, "build_postprocessing_client", lambda: client)
+
+    def create_preprocessing_client(kind):
+        assert kind == "preprocessing"
+        return SimpleNamespace(base_url=route)
+
+    monkeypatch.setattr(data_interface, "_api_client", create_preprocessing_client)
+
+    def publish(*, generation_backend=backend, last_day=end):
+        generation = WeatherGeneration(
+            CLI_REFERENCE,
+            dt.datetime.combine(CLI_REFERENCE, dt.time(0), dt.UTC),
+            CLI_REFERENCE - dt.timedelta(days=1),
+            last_day,
+            frozenset({"weather"}),
+            f"{generation_backend}.test",
+        )
+        with RecapWeatherState(tmp_path).writer() as writer:
+            writer.begin(generation)
+            writer.publish(generation)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected execution")
+
+    monkeypatch.setattr(recovery, "run_latest", forbidden)
+    monkeypatch.setattr(recovery, "_compute", forbidden)
+
+    def invoke(*, mode="month_0", member="GBT", issue=EXACT_ISSUE):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "recover_latest_forecasts.py",
+                "--exact",
+                "--forecast-date",
+                CLI_REFERENCE.isoformat(),
+                "--issue-date",
+                issue.isoformat(),
+                "--mode",
+                mode,
+                "--member",
+                member,
+                "--stations",
+                "090001",
+                "90002",
+            ],
+        )
+        return recovery.main()
+
+    return SimpleNamespace(
+        invoke=invoke, client=client, publish=publish, backend=backend, station_path=station_path
+    )
+
+
+def test_exact_cli_verified_healthy_and_repaired_keys_under_weather_and_write_locks(
+    exact_cli, monkeypatch, capsys
+):
+    exact_cli.publish()
+
+    def compute(
+        config, model, issue, codes, writer, cache, *, exact, weather_request, reference_date
+    ):
+        assert exact and model == "GBT" and issue == EXACT_ISSUE and reference_date == CLI_REFERENCE
+        assert codes == ["90002"]  # The configured padded alias was already healthy.
+        assert weather_request.station_codes == ("090001", "90002")
+        with pytest.raises(ForecastWriteBusy), forecast_write_lease(required=True, wait=False):
+            pytest.fail("The raw forecast writer lease must still be held")
+        # Re-enter using the same shared lock that DataInterfaceDB takes for its input recheck.
+        with weather_request.reader(reference_date, backend=exact_cli.backend):
+            return _exact_records(config, model, issue, codes, writer)
+
+    monkeypatch.setattr(recovery, "_compute", compute)
+    assert exact_cli.invoke() == 0
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert "local config loaded" in output.err
+    assert result["status"] == "complete"
+    assert (result["reference_date"], result["issue_date"]) == (
+        CLI_REFERENCE.isoformat(),
+        EXACT_ISSUE.isoformat(),
+    )
+    assert (result["protected"], result["recovered"]) == (1, 1)
+    assert [source["code"] for source in result["verified_sources"]] == ["90001", "90002"]
+    assert [(row["code"], row["date"]) for row in exact_cli.client.writes] == [
+        ("90002", EXACT_ISSUE.isoformat())
+    ]
+
+
+@pytest.mark.parametrize("problem", ["missing", "backend", "short", "busy"])
+def test_exact_cli_weather_and_writer_contention_are_pending(exact_cli, problem, capsys):
+    if problem == "backend":
+        exact_cli.publish(generation_backend=api_weather_backend("http://wrong.invalid:8000"))
+    elif problem == "short":
+        exact_cli.publish(last_day=CLI_REFERENCE + dt.timedelta(days=9))
+    elif problem == "busy":
+        exact_cli.publish()
+        with forecast_write_lease(required=True, wait=False):
+            assert exact_cli.invoke() == 3
+
+    if problem != "busy":
+        assert exact_cli.invoke() == 3
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "pending" and result["pending"] and not result["verified_sources"]
+    assert not exact_cli.client.writes
+
+
+@pytest.mark.parametrize("problem", ["binding", "coverage", "member", "issue", "alias", "station"])
+def test_exact_cli_rejects_invalid_scope_before_forecast_reads(
+    exact_cli, problem, monkeypatch, capsys
+):
+    def forbidden_read(**kwargs):
+        pytest.fail("Invalid scope must be rejected before reading forecasts")
+
+    monkeypatch.setattr(exact_cli.client, "read_long_term_forecasts", forbidden_read)
+    options = {}
+    if problem == "binding":
+        monkeypatch.delenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE")
+    elif problem == "coverage":
+        monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_LAST_DAY", CLI_REFERENCE.isoformat())
+    elif problem == "member":
+        options["member"] = "LR_Base"
+    elif problem == "issue":
+        options["issue"] = CLI_REFERENCE
+    elif problem == "alias":
+        exact_cli.station_path.write_text(json.dumps({"stationsID": ["090001", "90001", "90002"]}))
+    elif problem == "station":
+        exact_cli.station_path.write_text(json.dumps({"stationsID": ["090001"]}))
+
+    assert exact_cli.invoke(**options) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "error" and result["errors"] and not result["verified_sources"]
+
+
+def test_default_latest_cli_rejects_exact_scope_options(exact_cli, monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "recover_latest_forecasts.py",
+            "--forecast-date",
+            CLI_REFERENCE.isoformat(),
+            "--handoff",
+            "latest.json",
+            "--stations",
+            "090001",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        recovery.main()
+    assert error.value.code == 2
 
 
 def test_exact_dependency_and_incomplete_result_leave_unverified_keys_pending(exact_run):
@@ -703,6 +980,24 @@ def test_builtin_exact_recovery_requires_same_issue_weather_before_api(exact_run
     assert not client.reads and not client.writes
 
 
+def test_scheduled_exact_recovery_rejects_weather_for_stored_date_when_late(exact_run):
+    config = Config(models=("GBT",))
+    client = LeasedClient()
+    reference = EXACT_ISSUE + dt.timedelta(days=2)
+
+    with pytest.raises(ValueError, match="weather request for the captured operating date"):
+        exact_run(
+            config,
+            client,
+            {"month_0": {"GBT": ["90001"]}},
+            compute=None,
+            reference_date=reference,
+            weather_request=_weather_request(EXACT_ISSUE),
+        )
+
+    assert not client.reads and not client.writes
+
+
 def test_builtin_exact_recovery_keeps_weather_refusal_pending(exact_run, monkeypatch):
     import data_interface
     import run_forecast as runner
@@ -769,17 +1064,18 @@ def test_exact_protects_existing_forecast_that_arrives_during_compute(exact_run)
 
 
 @pytest.mark.parametrize(
-    "runoff_state",
+    ("runoff_state", "reference_delay"),
     [
-        "canonical-stale",
-        "canonical-null",
-        "canonical-conflict",
-        "configured-missing",
-        "configured-outage",
+        ("canonical-stale", 0),
+        ("canonical-null", 0),
+        ("canonical-conflict", 0),
+        ("configured-missing", 0),
+        ("configured-outage", 0),
+        ("canonical-conflict", 2),
     ],
 )
 def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_keys(
-    exact_run, monkeypatch, tmp_path, runoff_state
+    exact_run, monkeypatch, tmp_path, runoff_state, reference_delay
 ):
     import data_interface
     import run_forecast as runner
@@ -792,7 +1088,9 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
         def get_data_dependencies(self, model_name):
             return {"Discharge": 0, "EMCWF_Forecast": -6}
 
-    request = _weather_request(stations=("0042", "0043"))
+    as_of = EXACT_ISSUE + dt.timedelta(days=reference_delay)
+    reference_date = as_of if reference_delay else None
+    request = _weather_request(as_of, stations=("0042", "0043"))
     dates = pd.date_range(request.first_day, request.last_day)
     meteorology_reads = []
     runoff_reads = []
@@ -810,12 +1108,12 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
         def read_runoff(self, *, code, skip, **kwargs):
             assert code in {"43", "0043"}
             assert kwargs["horizon"] == "day"
-            assert kwargs["end_date"] == EXACT_ISSUE.isoformat()
+            assert kwargs["end_date"] == as_of.isoformat()
             runoff_reads.append((code, skip))
             if skip:
                 return pd.DataFrame()
             if code == "43":
-                date = EXACT_ISSUE
+                date = as_of
                 if runoff_state == "canonical-stale":
                     date -= dt.timedelta(days=1)
                 value = None if runoff_state == "canonical-null" else 4.0
@@ -824,7 +1122,7 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
                     raise OSError("Synthetic runoff API outage")
                 if runoff_state == "configured-missing":
                     return pd.DataFrame()
-                date, value = EXACT_ISSUE, 3.0
+                date, value = as_of, 3.0
             return pd.DataFrame({"date": [date], "code": [code], "discharge": [value]})
 
     api = InputAPI()
@@ -839,8 +1137,8 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
     )
     state = RecapWeatherState(tmp_path)
     generation = WeatherGeneration(
-        EXACT_ISSUE,
-        dt.datetime.combine(EXACT_ISSUE, dt.time(), dt.UTC),
+        as_of,
+        dt.datetime.combine(as_of, dt.time(), dt.UTC),
         request.first_day,
         request.last_day,
         frozenset({"weather"}),
@@ -852,6 +1150,7 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
 
     def run_single(interface, config, model, temporal, static, *offsets, **kwargs):
         assert interface.station_codes == ["0043"]
+        assert kwargs["issue_date"] == pd.Timestamp(EXACT_ISSUE)
         assert kwargs["station_codes"] == ["43"]
         assert temporal["code"].unique().tolist() == [43]
         assert temporal["discharge"].dropna().tolist() == [3.0]
@@ -867,10 +1166,13 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
     client = LeasedClient([current, dependency, older])
     plan = {"month_0": {"GBT": ["0042", "0043"]}}
 
-    result = exact_run(config, client, plan, compute=None, weather_request=request)
+    result = exact_run(
+        config, client, plan, compute=None, weather_request=request, reference_date=reference_date
+    )
 
     assert result["protected"] == 1
     assert {query["code"] for query in client.reads} == {"42", "43"}
+    assert {query["start_date"] for query in client.reads} == {EXACT_ISSUE.isoformat()}
     assert client.rows[key_tuple(current)] == current
     assert client.rows[key_tuple(older)] == older
     assert client.rows[key_tuple(dependency)] == dependency
@@ -896,7 +1198,9 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
     assert result["status"] == "complete", result
     assert result["recovered"] == 1
     assert [source["code"] for source in result["verified_sources"]] == ["42", "43"]
-    assert [record["code"] for record in client.writes] == ["43"]
+    assert [(row["date"], row["code"]) for row in client.writes] == [
+        (EXACT_ISSUE.isoformat(), "43")
+    ]
     assert runoff_reads == [("0043", 0), ("0043", 1)]
 
     def unexpected_input_read(_):
@@ -904,7 +1208,9 @@ def test_exact_padded_runoff_uses_configured_code_and_forecasts_use_canonical_ke
 
     monkeypatch.setattr(data_interface, "_api_client", unexpected_input_read)
     writes = copy.deepcopy(client.writes)
-    replay = exact_run(config, client, plan, compute=None, weather_request=request)
+    replay = exact_run(
+        config, client, plan, compute=None, weather_request=request, reference_date=reference_date
+    )
     assert replay["status"] == "complete", replay
     assert (replay["protected"], replay["recovered"]) == (2, 0)
     assert replay["verified_sources"] == result["verified_sources"]

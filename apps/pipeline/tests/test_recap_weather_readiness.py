@@ -111,6 +111,7 @@ def test_attempt_receipts_are_distinct_and_do_not_satisfy_readiness(staged, monk
     assert morning.complete()  # The attempt finished, but the forcing is still pending.
     assert _receipt(morning)["status"] == "DEFERRED"
     assert _receipt(morning)["generation"] is None
+    assert "origin" not in _receipt(morning)
     assert not pipeline.get_gateway_dependency(recap_request=REQUEST).complete()
     assert not Path(pipeline.get_marker_filepath("preprocessing_gateway")).exists()
     assert child.call_args.kwargs["command"] == [
@@ -286,6 +287,7 @@ def test_scheduled_gateway_ignores_stale_markers_and_keeps_independent_tasks(
         LuigiStatusCode.SUCCESS if child_exit == 0 else LuigiStatusCode.NOT_RUN
     )
     assert _receipt(attempt)["status"] == ("READY" if child_exit == 0 else "DEFERRED")
+    assert _receipt(attempt)["origin"] == "scheduled_morning"
     assert morning.complete() is (child_exit == 0)
     assert (mounted / "gateway_workflow.log").exists() is (child_exit == 0)
     assert stale_marker.read_text() == "stale legacy gateway marker"
@@ -312,6 +314,30 @@ def test_scheduled_gateway_ignores_stale_markers_and_keeps_independent_tasks(
     assert (mounted / "lr.log").read_text() == "ran"
     assert ml.output().exists() is (child_exit == 0)
     assert lt.output().exists() is (child_exit == 0)
+
+
+def test_scheduled_snow_failure_keeps_weather_deferral_discoverable(operational, monkeypatch):
+    from apps.pipeline.src.recap_deferred_issue import DeferredIssueStore
+
+    mounted, _ = operational
+    attempt = pipeline.RunPreprocessingGatewayWorkflow().requires()
+    monkeypatch.setattr(
+        pipeline.RecapWeatherPublicationAttempt,
+        "run_docker_container",
+        Mock(return_value=("gateway", 76, "")),
+    )
+    with pytest.raises(RuntimeError, match="Snow processing failed"):
+        attempt.run()
+    assert not attempt.complete()
+    assert _receipt(attempt)["snow_failed"] is True
+    assert _receipt(attempt)["origin"] == "scheduled_morning"
+    assert DeferredIssueStore(mounted).find_scheduled_deferral(
+        ISSUE,
+        backend_identity=attempt.backend_identity,
+        first_day=FIRST,
+        last_day=LAST,
+        streams=frozenset({"weather"}),
+    ) == Path(attempt.output().path)
 
 
 def test_scheduled_ml_and_lt_pass_the_verified_route_and_issue_to_children(

@@ -3,6 +3,7 @@
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 from recap_weather_state import uses_recap_weather
@@ -12,6 +13,25 @@ _LOCK_FILENAME = ".sapphire-forecast-write.lock"
 
 class ForecastWriteBusy(RuntimeError):
     """Another participating forecast writer holds the local deployment lease."""
+
+
+def maintenance_excluded_issue_dates() -> frozenset[date]:
+    """Read the exact issue dates protected by the scheduled maintenance caller."""
+    name = "SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES"
+    raw = os.getenv(name, "")
+    if not raw:
+        return frozenset()
+
+    days = set()
+    for value in raw.split(","):
+        try:
+            day = date.fromisoformat(value)
+            if day.isoformat() != value:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"{name} requires comma-separated YYYY-MM-DD dates") from None
+        days.add(day)
+    return frozenset(days)
 
 
 @contextmanager

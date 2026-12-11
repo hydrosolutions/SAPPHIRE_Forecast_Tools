@@ -102,6 +102,47 @@ _BASE_ENV = {
     "ieasyhydroforecast_OUTPUT_PATH_REANALYSIS": "reanalysis",
 }
 
+
+def test_maintenance_keeps_new_station_eligible_when_entire_batch_is_excluded(
+    tmp_path, monkeypatch
+):
+    for key, value in {
+        **_BASE_ENV,
+        "ieasyforecast_intermediate_data_path": str(tmp_path),
+        "SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES": "2024-01-01",
+    }.items():
+        monkeypatch.setenv(key, value)
+    (tmp_path / "reanalysis").mkdir()
+    (tmp_path / "reanalysis" / "forcing.csv").touch()
+    archive = tmp_path / "output" / "TFT"
+    archive.mkdir(parents=True)
+    existing = _make_forecast_df(["19999"], n_days=1)
+    hindcast = MagicMock(return_value=_make_forecast_df(["19998"], n_days=1))
+    writer = MagicMock(return_value=True)
+    monkeypatch.setattr(add_new_station, "get_permitted_station_codes", lambda: {"19999"})
+    monkeypatch.setattr(add_new_station, "_read_ml_forecasts_from_api", lambda **_: existing)
+    monkeypatch.setattr(add_new_station, "call_hindcast_script", hindcast)
+    monkeypatch.setattr(add_new_station, "SAPPHIRE_API_AVAILABLE", True)
+    monkeypatch.setattr(add_new_station, "_write_ml_forecast_to_api", writer)
+    monkeypatch.setattr(
+        add_new_station.utils_ml_forecast,
+        "get_hydroposts_for_pentadal_and_decadal_forecasts",
+        lambda: (["19998"], ["19998"], _make_hydroposts_df(["19998"])),
+    )
+
+    add_new_station.main()
+
+    hindcast.assert_called_once()
+    writer.assert_not_called()
+    assert not list(archive.iterdir())
+
+    monkeypatch.delenv("SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES")
+    add_new_station.main()
+    assert hindcast.call_count == 2
+    assert writer.call_count == 2
+    assert len(list(archive.glob("*.csv"))) == 2
+
+
 # ---------------------------------------------------------------------------
 # Test class: Per-code read behavior
 # ---------------------------------------------------------------------------

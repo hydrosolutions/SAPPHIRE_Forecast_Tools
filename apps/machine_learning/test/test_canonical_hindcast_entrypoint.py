@@ -757,6 +757,32 @@ class TestHindcastMainApiWriterCapture:
         )
 
 
+@pytest.mark.parametrize(
+    ("excluded", "admitted"),
+    [
+        ("2024-03-02", {"2024-03-01", "2024-03-03"}),
+        ("2024-03-01,2024-03-02,2024-03-03", set()),
+    ],
+)
+def test_maintenance_hindcast_child_filters_its_own_writes(
+    tmp_path, monkeypatch, excluded, admitted
+):
+    monkeypatch.setenv("SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES", excluded)
+
+    result = _run_main("TFT", "PENTAD", "2024-03-01", "2024-03-03", tmp_path, monkeypatch)
+
+    assert len(result["predictor_calls"]) == 1
+    assert len(result["csv_files"]) == 1
+    assert set(result["csv_df"]["forecast_date"]) == admitted
+    assert len(result["csv_df"]) == 11 * len(admitted)
+    if admitted:
+        assert len(result["api_calls"]) == 1
+        data = result["api_calls"][0]["data"]
+        assert set(data["forecast_date"].dt.strftime("%Y-%m-%d")) == admitted
+    else:
+        assert not result["api_calls"]
+
+
 # ============================================================================
 # 4. Complete output set: CSV and API payload contain exactly 11×num_issues rows
 #    with the exact (code, forecast_date, date) triples derived from requested

@@ -190,6 +190,16 @@ def model_scheduled_issue_date(
     )
 
 
+def effective_operational_issue_date(
+    today: pd.Timestamp, scheduled_issue_date: pd.Timestamp
+) -> pd.Timestamp | None:
+    """Return the operational forecast key date inside the scheduled window."""
+    day_offset = (today - scheduled_issue_date).days
+    if not within_issue_window(day_offset):
+        return None
+    return scheduled_issue_date if day_offset > 0 else today
+
+
 def check_valid_forecast_issue_date(
     forecast_configs: ForecastConfig, model_name: str, forecast_date: pd.Timestamp | None = None
 ) -> pd.Timestamp | None:
@@ -206,8 +216,9 @@ def check_valid_forecast_issue_date(
     # Compare when the forecast is issued and when it should be issued
     scheduled_issue_date = model_scheduled_issue_date(forecast_configs, model_name, today)
     day_offset = (today - scheduled_issue_date).days  # negative = early, positive = late
+    effective_issue_date = effective_operational_issue_date(today, scheduled_issue_date)
 
-    if not within_issue_window(day_offset):
+    if effective_issue_date is None:
         logger.info(
             "Model %s not scheduled: %d days from issue date %s — skipping",
             model_name,
@@ -222,7 +233,6 @@ def check_valid_forecast_issue_date(
             f"Adjusting forecast issue date from {today.date()} to "
             f"scheduled issue date {scheduled_issue_date.date()} for model {model_name}"
         )
-        today = scheduled_issue_date
 
     if day_offset != 0:
         direction = "before" if day_offset < 0 else "after"
@@ -233,7 +243,7 @@ def check_valid_forecast_issue_date(
             f"({scheduled_issue_date.date()}). Forecasts are normalized to calendar monthly values; "
             f"off-schedule runs may lead to degradation in forecast quality."
         )
-    return today
+    return effective_issue_date
 
 
 # ─────────────────────────────────────────────────────────────────

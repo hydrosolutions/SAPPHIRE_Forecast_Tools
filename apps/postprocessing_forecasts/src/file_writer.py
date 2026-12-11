@@ -180,8 +180,61 @@ def save_forecast_data(
     Returns:
         None
     """
+    return _save_forecast_data(config, simulated, write_csv, require_api)
+
+
+def save_maintenance_forecast_data(
+    config, simulated: pd.DataFrame, excluded_issue_dates: frozenset[dt_module.date]
+):
+    """Refresh ordinary rows while preserving each CSV's reserved issue rows."""
+    return _save_forecast_data(
+        config, simulated, True, False, excluded_issue_dates=excluded_issue_dates
+    )
+
+
+def _maintenance_csv_rows(frame: pd.DataFrame, path: str, excluded: set[str]) -> pd.DataFrame:
+    if not excluded:
+        return frame
+    admitted = frame.loc[~frame["date"].isin(excluded)] if "date" in frame else frame
+    try:
+        previous = pd.read_csv(path, dtype=str, keep_default_na=False)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        return admitted
+    if previous.empty:
+        return admitted
+    # Match by calendar date while keeping every previous field as stored text.
+    issue_dates = pd.to_datetime(previous["date"], format="mixed", errors="coerce").dt.strftime(
+        "%Y-%m-%d"
+    )
+    reserved = previous.loc[issue_dates.isin(excluded)]
+    if reserved.empty:
+        return admitted
+    return pd.concat([admitted, reserved], ignore_index=True)
+
+
+def _verify_maintenance_csv(frame: pd.DataFrame, path: str) -> tuple[bool, str]:
+    """Verify the saved CSV with its reserved rows and original field spellings."""
+    try:
+        with open(path, encoding="utf-8", newline="") as stream:
+            matches = stream.read() == frame.to_csv(index=False)
+    except (OSError, UnicodeError) as error:
+        return False, f"Failed to read latest maintenance CSV for verification: {error}"
+    if matches:
+        return True, f"Verified {len(frame)} latest maintenance CSV rows"
+    return False, "Latest maintenance CSV differs from the expected output"
+
+
+def _save_forecast_data(
+    config,
+    simulated: pd.DataFrame,
+    write_csv: bool,
+    require_api: bool,
+    *,
+    excluded_issue_dates: frozenset[dt_module.date] = frozenset(),
+):
     horizon = config.name
     period_col = config.period_col
+    excluded = {day.isoformat() for day in excluded_issue_dates}
 
     filename = os.path.join(
         os.getenv("ieasyforecast_intermediate_data_path"),
@@ -217,7 +270,9 @@ def save_forecast_data(
     write_diagnostics.diagnose_forecast_data(simulated, horizon, f"{horizon} combined")
     if write_csv:
         try:
-            atomic_write_csv(simulated, filename, index=False)
+            atomic_write_csv(
+                _maintenance_csv_rows(simulated, filename, excluded), filename, index=False
+            )
         except Exception as e:
             logger.error(f"Could not write forecast data to {filename}.")
             raise e
@@ -230,7 +285,8 @@ def save_forecast_data(
     )
     if write_csv:
         try:
-            atomic_write_csv(simulated_latest, filename_latest, index=False)
+            csv_latest = _maintenance_csv_rows(simulated_latest, filename_latest, excluded)
+            atomic_write_csv(csv_latest, filename_latest, index=False)
         except Exception as e:
             logger.error(f"Could not write latest forecast data to {filename_latest}.")
             raise e
@@ -246,10 +302,14 @@ def save_forecast_data(
         raise RuntimeError(
             "API unavailable but require_api=True; refusing to report success without writing"
         )
-    if api_writer.SAPPHIRE_API_AVAILABLE:
+    api_latest = simulated_latest
+    if excluded and not simulated_latest.empty:
+        # Keep latest selection unchanged. Filtering earlier would promote older rows.
+        api_latest = simulated_latest.loc[~simulated_latest["date"].isin(excluded)]
+    if api_writer.SAPPHIRE_API_AVAILABLE and (not excluded or not api_latest.empty):
         ok = False
         try:
-            ok = api_writer._write_combined_forecast_to_api(simulated_latest, horizon)
+            ok = api_writer._write_combined_forecast_to_api(api_latest, horizon)
         except Exception as e:
             fl._handle_api_write_error(e, f"{horizon} combined forecasts")
         if require_api and not ok:
@@ -267,13 +327,16 @@ def save_forecast_data(
             horizon,
         )
 
-        is_consistent, message = fl._verify_preprocessing_write_consistency(
-            written_data=simulated_latest,
-            csv_file_path=filename_latest,
-            data_type=f"combined forecasts {horizon}",
-            key_columns=["code", "date", period_col, "model_short"],
-            value_columns=["forecasted_discharge"],
-        )
+        if excluded:
+            is_consistent, message = _verify_maintenance_csv(csv_latest, filename_latest)
+        else:
+            is_consistent, message = fl._verify_preprocessing_write_consistency(
+                written_data=simulated_latest,
+                csv_file_path=filename_latest,
+                data_type=f"combined forecasts {horizon}",
+                key_columns=["code", "date", period_col, "model_short"],
+                value_columns=["forecasted_discharge"],
+            )
 
         if is_consistent:
             logger.info("CONSISTENCY CHECK PASSED: %s", message)

@@ -13,9 +13,10 @@ import hashlib
 import json
 import math
 import os
+import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -528,6 +529,7 @@ def run_maintenance_recovery(
     execute=True,
     audit_dir=None,
     budget_seconds=300,
+    excluded_issue_dates=(),
 ):
     """Bounded latest-only recovery with a durable fair date/station cursor."""
     if (
@@ -546,9 +548,25 @@ def run_maintenance_recovery(
     backend.allow_absent = True
     models = models or [os.getenv("SAPPHIRE_MODEL_TO_USE", "").upper()]
     today = forecast_date or date.today()
+    latest_dates = latest_issue_dates(today)
+    excluded = {issue.isoformat() for issue in excluded_issue_dates}
+    eligible_dates = [issue for issue in latest_dates.values() if issue not in excluded]
+    combined = {
+        "status": "empty",
+        "results": [],
+        "errors": [],
+        "skipped": [],
+        "previews": [],
+        "latest_issue_dates": latest_dates,
+        "limitations": [
+            "Mixed/unsupported partial units remain protected; confirmed wholly absent units are eligible."
+        ],
+    }
+    if not eligible_dates:
+        return combined
     # Preserve readiness/configuration gates before opening durable state.
     codes = sorted(backend.module.get_permitted_station_codes() or [])
-    gate = backend.preview([latest_issue_dates(today)["pentad"]], models, codes[:1])
+    gate = backend.preview(eligible_dates[:1], models, codes[:1])
     if gate["gate_blocked"]:
         reason = gate["gate_blocked"]
         configuration_off = reason.startswith(
@@ -566,20 +584,14 @@ def run_maintenance_recovery(
             "errors": [],
         }
     try:
-        units = [(d, code, model) for d, code in configured_latest_units(today) for model in models]
+        units = [
+            (d, code, model)
+            for d, code in configured_latest_units(today)
+            if d not in excluded
+            for model in models
+        ]
     except (OSError, ValueError, TypeError) as error:
         return {"status": "blocked", "reason": str(error), "results": [], "errors": []}
-    combined = {
-        "status": "empty",
-        "results": [],
-        "errors": [],
-        "skipped": [],
-        "previews": [],
-        "latest_issue_dates": latest_issue_dates(today),
-        "limitations": [
-            "Mixed/unsupported partial units remain protected; confirmed wholly absent units are eligible."
-        ],
-    }
     if not units:
         return combined
     directory = audit_directory(audit_dir) if execute else None
@@ -711,13 +723,64 @@ def _late_weather_write_lease(issue):
         yield
 
 
+def plan_deferred_day(issue_date: date, models: list[str]) -> dict:
+    """Read the configured ordinary DAY targets eligible for exact recovery."""
+    if os.getenv("ieasyhydroforecast_run_ML_models") != "True":
+        raise ValueError("Operational ML forecasting is disabled")
+
+    from make_forecast import get_rivers_to_predict
+    from recalculate_nan_forecasts import _RECOVERY_SUPPORTED_MODELS, get_permitted_station_codes
+
+    requested = sorted({model.strip().upper() for model in models})
+    configured = os.getenv("ieasyhydroforecast_available_ML_models", "").split(",")
+    if not requested or any(
+        model not in _RECOVERY_SUPPORTED_MODELS or model not in configured for model in requested
+    ):
+        raise ValueError("DAY planning requires configured ML models supported by exact recovery")
+
+    permitted = get_permitted_station_codes()
+    if not permitted:
+        raise ValueError("Exact DAY recovery requires a nonempty permitted station configuration")
+
+    scopes = {}
+    for model in requested:
+        try:
+            stations, _ = get_rivers_to_predict(model)
+        except (KeyError, OSError, TypeError, ValueError):
+            raise ValueError(
+                f"Cannot resolve ordinary DAY station eligibility for {model}"
+            ) from None
+        # Ordinary DAY uses integer station codes before persisting them as strings.
+        scopes[model] = sorted({str(code) for code in stations})
+
+    targets = {code for codes in scopes.values() for code in codes}
+    if not targets <= permitted:
+        raise ValueError("Canonical DAY station keys are outside the configured recovery scope")
+    # A configured alias can collide even if the canonical spelling is also permitted.
+    for code in permitted - targets:
+        try:
+            canonical = str(int(code))
+        except ValueError:
+            continue
+        if canonical in targets:
+            raise ValueError("Configured station aliases overlap canonical DAY keys")
+
+    return {"status": "planned", "issue_date": issue_date.isoformat(), "models": scopes}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     dates = parser.add_mutually_exclusive_group(required=True)
     dates.add_argument("--issue-dates", nargs="+")
     dates.add_argument("--latest", action="store_true")
     parser.add_argument("--forecast-date", type=date.fromisoformat)
+    parser.add_argument(
+        "--exclude-issue-date", action="append", type=date.fromisoformat, default=[]
+    )
     parser.add_argument("--late-weather", action="store_true")
+    parser.add_argument(
+        "--plan-deferred-day", action="store_true", help="Report configured exact DAY scope as JSON"
+    )
     parser.add_argument("--models", nargs="+", required=True)
     selector = parser.add_mutually_exclusive_group(required=True)
     selector.add_argument("--stations", nargs="+")
@@ -726,8 +789,38 @@ def main():
     parser.add_argument("--audit-dir")
     parser.add_argument("--budget-seconds", type=float, default=300)
     args = parser.parse_args()
+    if args.plan_deferred_day:
+        if (
+            args.latest
+            or args.late_weather
+            or args.exclude_issue_date
+            or args.execute
+            or args.audit_dir is not None
+            or not args.configured_stations
+            or not args.forecast_date
+            or args.issue_dates != [args.forecast_date.isoformat()]
+        ):
+            parser.error(
+                "--plan-deferred-day requires one --issue-dates matching --forecast-date "
+                "and --configured-stations in planning mode"
+            )
+        with redirect_stdout(sys.stderr):
+            import setup_library
+
+            try:
+                setup_library.load_environment()
+            except (OSError, ValueError):
+                parser.error("Cannot load the environment for DAY planning")
+            try:
+                result = plan_deferred_day(args.forecast_date, args.models)
+            except ValueError as error:
+                parser.error(str(error))
+        print(json.dumps(result, separators=(",", ":")))
+        return 0
     if args.latest and (not args.forecast_date or not args.configured_stations):
         parser.error("--latest requires --forecast-date and --configured-stations")
+    if args.exclude_issue_date and not args.latest:
+        parser.error("--exclude-issue-date requires --latest")
     if args.late_weather and (
         args.latest
         or not args.stations
@@ -773,6 +866,7 @@ def main():
                     audit_dir=args.audit_dir,
                     budget_seconds=args.budget_seconds,
                     backend=backend,
+                    excluded_issue_dates=args.exclude_issue_date,
                 )
             else:
                 codes = args.stations or sorted(backend.module.get_permitted_station_codes() or [])

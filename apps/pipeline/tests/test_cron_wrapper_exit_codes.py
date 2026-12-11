@@ -34,6 +34,7 @@ Two layers are tested, mirroring the reasoning INFRA-023 established:
 """
 
 import os
+import select
 import stat
 import subprocess
 import sys
@@ -307,7 +308,18 @@ class TestDailyMaintenanceStickyAggregate:
         assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _run_daily_with_shared_log(tmp_path, compose_exit=0, frontend_exit=0, publication_exit=0):
+def _run_daily_with_shared_log(
+    tmp_path,
+    compose_exit=0,
+    frontend_exit=0,
+    publication_exit=0,
+    *,
+    recap_preflight=None,
+    recap_preflight_exit=0,
+    recap_dispatch_exit=0,
+    recap_competing=False,
+    recap_legacy_image=False,
+):
     """Like _run_daily but all four stages append to a single shared event log.
 
     Each stub records one line when actually invoked:
@@ -333,6 +345,28 @@ def _run_daily_with_shared_log(tmp_path, compose_exit=0, frontend_exit=0, public
         'if [ "$1" = "compose" ]; then\n'
         '  for arg in "$@"; do\n'
         '    if [ "$arg" = "run" ]; then\n'
+        '      case " $* " in\n'
+        '        *" --preflight "*)\n'
+        f'          printf "event:preflight\\n" >> "{shared_log}"\n'
+        '          if [ "${FAKE_RECAP_LEGACY:-}" = true ]; then\n'
+        '            while [ "$#" -gt 0 ] && [ "$1" != python ]; do shift; done\n'
+        '            [ "$#" -gt 0 ] || exit 1\n'
+        "            shift\n"
+        '            exec "$FAKE_RECAP_PYTHON" "$@"\n'
+        "          fi\n"
+        '          if [ "${FAKE_RECAP_HOLD:-}" = true ]; then\n'
+        '            printf "first wrapper reached preflight\\n" >&2\n'
+        "            IFS= read -r ignored\n"
+        "          fi\n"
+        '          printf "%s\\n" "$FAKE_RECAP_PREFLIGHT"\n'
+        f"          exit {recap_preflight_exit} ;;\n"
+        '        *" --dispatch "*)\n'
+        f'          printf "event:replay\\n" >> "{shared_log}"\n'
+        f"          exit {recap_dispatch_exit} ;;\n"
+        '        *" PrepRunoffMaintenance "*)\n'
+        f'          printf "event:runoff\\n" >> "{shared_log}"\n'
+        "          exit 0 ;;\n"
+        "      esac\n"
         f'      printf "event:luigi\\n" >> "{shared_log}"\n'
         f"      exit {compose_exit}\n"
         "    fi\n"
@@ -347,10 +381,15 @@ def _run_daily_with_shared_log(tmp_path, compose_exit=0, frontend_exit=0, public
     curl.chmod(0o755)
 
     env_file = _make_env_file(tmp_path)
+    if recap_preflight is not None:
+        (env_file.parent.parent / "intermediate_data").mkdir()
+        with env_file.open("a") as stream:
+            stream.write("SAPPHIRE_RECAP_SCHEDULED_WEATHER=true\n")
 
     extra = {
         "bin/run_latest_forecast_recovery.sh": (
-            f'#!/bin/bash\nprintf "event:recovery\\n" >> "{shared_log}"\nexit 0\n'
+            f'#!/bin/bash\nprintf "event:recovery\\n" >> "{shared_log}"\n'
+            f'printf "latest %s\\n" "$*" >> "{docker_log}"\nexit 0\n'
         ),
         "bin/yearly_runoff_hydrograph_aggregation.sh": (
             "#!/bin/bash\n"
@@ -377,8 +416,48 @@ def _run_daily_with_shared_log(tmp_path, compose_exit=0, frontend_exit=0, public
         env["FAKE_FRONTEND_EXIT_CODE"] = str(frontend_exit)
     if publication_exit != 0:
         env["FAKE_PUBLICATION_EXIT_CODE"] = str(publication_exit)
+    if recap_preflight is not None:
+        env["FAKE_RECAP_PREFLIGHT"] = recap_preflight
+    else:
+        env.pop("SAPPHIRE_RECAP_SCHEDULED_WEATHER", None)
+    if recap_legacy_image:
+        legacy = tmp_path / "apps/pipeline/pipeline_docker.py"
+        legacy.parent.mkdir(parents=True)
+        (legacy.parent.parent / "__init__.py").touch()
+        (legacy.parent / "__init__.py").touch()
+        legacy.write_text(
+            'from pathlib import Path\nif __name__ == "__main__":\n'
+            '    Path("unintended-forecast").touch()\n'
+        )
+        env["FAKE_RECAP_LEGACY"] = "true"
+        env["FAKE_RECAP_PYTHON"] = sys.executable
+        env["PYTHONPATH"] = str(tmp_path)
 
     script = os.path.join(_BIN, WRAPPERS["daily_maintenance"])
+    if recap_competing:
+        command = ["bash", script, str(env_file)]
+        with subprocess.Popen(
+            command,
+            cwd=str(tmp_path),
+            env=env | {"FAKE_RECAP_HOLD": "true"},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as first:
+            try:
+                ready, _, _ = select.select([first.stderr], [], [], 15)
+                assert (
+                    ready and first.stderr.readline().strip() == "first wrapper reached preflight"
+                )
+                competing = subprocess.run(
+                    command, cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=15
+                )
+            finally:
+                out, err = first.communicate(input="continue\n", timeout=30)
+        assert first.returncode == 0, out + err
+        return competing, shared_log
+
     result = subprocess.run(
         ["bash", script, str(env_file)],
         cwd=str(tmp_path),
@@ -388,6 +467,168 @@ def _run_daily_with_shared_log(tmp_path, compose_exit=0, frontend_exit=0, public
         timeout=120,
     )
     return result, shared_log
+
+
+def test_ordinary_daily_wrapper_does_not_enter_recap_lanes(tmp_path):
+    result, log = _run_daily_with_shared_log(tmp_path)
+    calls = (tmp_path / "docker_calls_ordered.log").read_text()
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == [
+        "event:luigi",
+        "event:recovery",
+        "event:publication",
+        "event:frontend",
+    ]
+    assert "--exclude-issue-date" not in calls
+    assert "SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES" not in calls
+
+
+def test_recap_daily_wrapper_protects_all_reserved_dates_and_replays_only_today(tmp_path):
+    result, log = _run_daily_with_shared_log(
+        tmp_path,
+        compose_exit=1,
+        recap_preflight="worker log\nRECAP_DAILY_V1 2026-12-10 2026-12-05,2026-12-10",
+        recap_dispatch_exit=75,
+    )
+    calls = (tmp_path / "docker_calls_ordered.log").read_text()
+
+    assert result.returncode == 1
+    assert log.read_text().splitlines() == [
+        "event:preflight",
+        "event:luigi",
+        "event:replay",
+        "event:recovery",
+        "event:publication",
+        "event:frontend",
+    ]
+    assert "-e SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES=2026-12-05,2026-12-10" in calls
+    assert "run_recap_daily_maintenance(sys.argv[1:])) --dispatch 2026-12-10" in calls
+    assert (
+        "--reuse-existing-tunnel --exclude-issue-date 2026-12-05 --exclude-issue-date 2026-12-10"
+        in calls
+    )
+    assert "replay remains pending for 2026-12-10" in result.stdout
+    assert not (tmp_path / "data/intermediate_data/.recap_daily_maintenance.lock").exists()
+
+
+def test_recap_daily_wrapper_keeps_untrusted_plans_away_from_forecast_writers(tmp_path):
+    result, log = _run_daily_with_shared_log(
+        tmp_path, recap_preflight="RECAP_DAILY_V1 2026-12-10 2026-02-30"
+    )
+
+    assert result.returncode == 1
+    assert log.read_text().splitlines() == [
+        "event:preflight",
+        "event:runoff",
+        "event:publication",
+        "event:frontend",
+    ]
+    assert "preflight failed" in result.stderr
+
+
+def test_recap_preflight_on_older_image_never_invokes_its_default_workflow(tmp_path):
+    result, log = _run_daily_with_shared_log(tmp_path, recap_preflight="", recap_legacy_image=True)
+
+    assert result.returncode == 1
+    assert "cannot import name 'run_recap_daily_maintenance'" in result.stderr
+    assert not (tmp_path / "unintended-forecast").exists()
+    assert log.read_text().splitlines() == [
+        "event:preflight",
+        "event:runoff",
+        "event:publication",
+        "event:frontend",
+    ]
+
+
+@pytest.mark.parametrize("cleanup_known_before_replay", [False, True])
+def test_recap_daily_wrapper_withholds_writers_after_unconfirmed_cleanup(
+    tmp_path, cleanup_known_before_replay
+):
+    result, log = _run_daily_with_shared_log(
+        tmp_path,
+        recap_preflight="RECAP_DAILY_V1 2026-12-10 2026-12-10",
+        recap_preflight_exit=78 if cleanup_known_before_replay else 0,
+        recap_dispatch_exit=78,
+    )
+
+    assert result.returncode == 1
+    stages = ["event:preflight"]
+    if not cleanup_known_before_replay:
+        stages += ["event:luigi", "event:replay"]
+    assert log.read_text().splitlines() == [*stages, "event:frontend"]
+    assert "cleanup is unconfirmed" in result.stderr
+    assert (tmp_path / "data/intermediate_data/.recap_daily_maintenance.lock").is_dir()
+
+
+@pytest.mark.parametrize("unacknowledged_exit", [1, 137])
+def test_recap_unacknowledged_worker_keeps_next_wrapper_behind_the_host_lease(
+    tmp_path, unacknowledged_exit
+):
+    original, log = _run_daily_with_shared_log(
+        tmp_path,
+        recap_preflight="RECAP_DAILY_V1 2026-12-10 2026-12-10",
+        recap_dispatch_exit=unacknowledged_exit,
+    )
+    env = os.environ | {
+        "PATH": f"{tmp_path / 'stubs_ordered'}{os.pathsep}{os.environ.get('PATH', '')}"
+    }
+    env.pop("ieasyhydroforecast_env_file_path", None)
+    lines = log.read_text().splitlines()
+
+    competing = subprocess.run(
+        [
+            "bash",
+            os.path.join(_BIN, WRAPPERS["daily_maintenance"]),
+            str(tmp_path / "data/config/.env_test_kghm"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert original.returncode == competing.returncode == 1
+    assert f"cleanup is unconfirmed (exit {unacknowledged_exit})" in original.stderr
+    assert "lock could not be acquired" in competing.stderr
+    assert lines == ["event:preflight", "event:luigi", "event:replay", "event:frontend"]
+    assert log.read_text().splitlines() == lines
+
+
+def test_recap_acknowledged_failure_releases_host_lease_and_allows_follow_on_jobs(tmp_path):
+    result, log = _run_daily_with_shared_log(
+        tmp_path, recap_preflight="RECAP_DAILY_V1 2026-12-10 2026-12-10", recap_dispatch_exit=79
+    )
+
+    assert result.returncode == 1
+    assert "Recap DAY replay failed for 2026-12-10 (exit 79)" in result.stderr
+    assert log.read_text().splitlines() == [
+        "event:preflight",
+        "event:luigi",
+        "event:replay",
+        "event:recovery",
+        "event:publication",
+        "event:frontend",
+    ]
+    assert not (tmp_path / "data/intermediate_data/.recap_daily_maintenance.lock").exists()
+
+
+def test_concurrent_recap_daily_wrapper_cannot_start_writers(tmp_path):
+    competing, log = _run_daily_with_shared_log(
+        tmp_path, recap_preflight="RECAP_DAILY_V1 2026-12-10 -", recap_competing=True
+    )
+
+    assert competing.returncode == 1
+    assert "lock could not be acquired" in competing.stderr
+    assert log.read_text().splitlines() == [
+        "event:preflight",
+        "event:luigi",
+        "event:recovery",
+        "event:publication",
+        "event:frontend",
+    ]
+    assert not (tmp_path / "data/intermediate_data/.recap_daily_maintenance.lock").exists()
 
 
 def _run_daily_spaced_env(tmp_path, publication_exit=0):

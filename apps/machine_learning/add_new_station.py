@@ -41,6 +41,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from forecast_write_lease import maintenance_excluded_issue_dates
 from scr import utils_ml_forecast
 from scr.utils_ml_forecast import (
     _CANONICAL_GENERATION_MODELS,
@@ -48,7 +49,9 @@ from scr.utils_ml_forecast import (
     _read_ml_forecasts_from_api,
     _write_ml_forecast_to_api,
     canonical_ml_mode,
+    exclude_maintenance_forecast_rows,
     get_permitted_station_codes,
+    preserve_excluded_forecast_csv_rows,
 )
 
 
@@ -145,6 +148,7 @@ def main():
 
     # Load the environment variables
     sl.load_environment()
+    excluded_issues = maintenance_excluded_issue_dates()
     # --------------------------------------------------------------------
     # DEFINE WHICH MODEL TO USE
     # --------------------------------------------------------------------
@@ -319,7 +323,11 @@ def main():
                 pentad_hindcast_daily["forecast_date"]
             )
             pentad_hindcast_daily["date"] = pd.to_datetime(pentad_hindcast_daily["date"])
+        pentad_hindcast_daily = exclude_maintenance_forecast_rows(
+            pentad_hindcast_daily, excluded_issues
+        )
 
+    if new_codes_pentad and (not excluded_issues or not pentad_hindcast_daily.empty):
         logger.info("Pentad hindcast daily is generated")
         # Append the new pentad forecast to the existing pentad forecast
         pentad_forecast = pd.concat([pentad_forecast, pentad_hindcast_daily], ignore_index=True)
@@ -331,6 +339,9 @@ def main():
         # Save
         path_pentad_out_daily = os.path.join(
             OUTPUT_PATH_DISCHARGE, f"pentad_{MODEL_TO_USE}_forecast.csv"
+        )
+        pentad_forecast = preserve_excluded_forecast_csv_rows(
+            pentad_forecast, path_pentad_out_daily, excluded_issues
         )
         pentad_forecast.to_csv(path_pentad_out_daily, index=False)
         # API write (primary) — CSV above is deprecated fallback
@@ -346,7 +357,7 @@ def main():
         print(
             f"The forecast files for model pentadal {MODEL_TO_USE} are saved in the directory: {OUTPUT_PATH_DISCHARGE}"
         )
-    else:
+    elif not new_codes_pentad:
         logger.info("No new codes for pentad forecast")
 
     # Decad
@@ -365,7 +376,11 @@ def main():
                 decad_hindcast_daily["forecast_date"]
             )
             decad_hindcast_daily["date"] = pd.to_datetime(decad_hindcast_daily["date"])
+        decad_hindcast_daily = exclude_maintenance_forecast_rows(
+            decad_hindcast_daily, excluded_issues
+        )
 
+    if new_codes_decad and (not excluded_issues or not decad_hindcast_daily.empty):
         logger.info("Decad hindcast daily is generated")
         # Append the new decad forecast to the existing decad forecast
         decad_forecast = pd.concat([decad_forecast, decad_hindcast_daily], ignore_index=True)
@@ -377,6 +392,9 @@ def main():
         # Save
         path_decad_out_daily = os.path.join(
             OUTPUT_PATH_DISCHARGE, f"decad_{MODEL_TO_USE}_forecast.csv"
+        )
+        decad_forecast = preserve_excluded_forecast_csv_rows(
+            decad_forecast, path_decad_out_daily, excluded_issues
         )
         decad_forecast.to_csv(path_decad_out_daily, index=False)
         # API write (primary) — CSV above is deprecated fallback
@@ -392,7 +410,7 @@ def main():
         print(
             f"The forecast files for model decadal {MODEL_TO_USE} are saved in the directory: {OUTPUT_PATH_DISCHARGE}"
         )
-    else:
+    elif not new_codes_decad:
         logger.info("No new codes for decad forecast")
 
     logger.info("The script to add new stations to the forecast is finished")

@@ -605,6 +605,40 @@ def normalize_ml_csv_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df[[c for c in ML_CANONICAL_CSV_COLUMNS if c in df.columns]]
 
 
+def _forecast_issue_days(forecast_dates: pd.Series) -> pd.Series:
+    return forecast_dates.map(lambda value: pd.to_datetime(value).date())
+
+
+def exclude_maintenance_forecast_rows(
+    data: pd.DataFrame, excluded_issues: frozenset[datetime.date]
+) -> pd.DataFrame:
+    """Keep maintenance proposals outside the reserved forecast issue dates."""
+    if not excluded_issues or data.empty:
+        return data
+    return data.loc[~_forecast_issue_days(data["forecast_date"]).isin(excluded_issues)].copy()
+
+
+def preserve_excluded_forecast_csv_rows(
+    data: pd.DataFrame, path: str, excluded_issues: frozenset[datetime.date]
+) -> pd.DataFrame:
+    """Keep exactly the previous CSV rows for reserved issue dates."""
+    if not excluded_issues:
+        return data
+    data = exclude_maintenance_forecast_rows(data, excluded_issues)
+    try:
+        previous = pd.read_csv(path, dtype=str, keep_default_na=False)
+    except FileNotFoundError:
+        return data
+    preserved = previous.loc[_forecast_issue_days(previous["forecast_date"]).isin(excluded_issues)]
+    if preserved.empty:
+        return data
+    combined = pd.concat([data, preserved], ignore_index=True)
+    # Pandas writes mixed strings and timestamps with different date formats.
+    for column in ("forecast_date", "date"):
+        combined[column] = pd.to_datetime(combined[column], format="mixed")
+    return combined.sort_values("forecast_date", key=_forecast_issue_days, kind="stable")
+
+
 def get_permitted_station_codes() -> set[str] | None:
     """Load org-scoped station codes from config files.
 

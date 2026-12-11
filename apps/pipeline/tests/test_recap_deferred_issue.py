@@ -16,11 +16,13 @@ from recap_weather_state import (
 )
 
 from apps.pipeline.src.recap_deferred_issue import (
+    SCHEDULED_MORNING_ORIGIN,
     DeferredIssuePlan,
     DeferredIssueStore,
     RecoveryResult,
     RecoveryScope,
     RefreshResult,
+    ReplayCleanupUnconfirmed,
 )
 
 ISSUE = date(2026, 12, 10)
@@ -71,6 +73,22 @@ def _receipt(base, plan, **fields):
     return path
 
 
+def _scheduled_receipt(base, plan, **fields):
+    data = {"origin": SCHEDULED_MORNING_ORIGIN} | fields
+    path = _receipt(base, plan, **data)
+    return path.rename(path.with_name(f"{plan.morning_attempt}.json"))
+
+
+def _find_scheduled_deferral(store, plan):
+    return store.find_scheduled_deferral(
+        plan.issue_date,
+        backend_identity=plan.backend_identity,
+        first_day=plan.first_day,
+        last_day=plan.last_day,
+        streams=plan.streams,
+    )
+
+
 def _ready(base, plan, **changes):
     generation = WeatherGeneration(
         plan.issue_date,
@@ -96,6 +114,20 @@ def _dispatch(store, refresh, recover, **options):
         timezone,
         refresh=refresh,
         recover=recover,
+        **(
+            {"now": lambda: LATE, "monotonic": lambda: 0, "budget_seconds": 30, "max_units": 20}
+            | options
+        ),
+    )
+
+
+def _dispatch_scheduled(store, refresh, recover_batch, **options):
+    return store.dispatch_scheduled(
+        ISSUE,
+        "destination-a",
+        ZONE,
+        refresh=refresh,
+        recover_batch=recover_batch,
         **(
             {"now": lambda: LATE, "monotonic": lambda: 0, "budget_seconds": 30, "max_units": 20}
             | options
@@ -140,6 +172,163 @@ def test_original_issue_recovers_after_utc_date_rollover(tmp_path, plan):
     forbidden.assert_not_called()
     file = tmp_path / "recap_weather" / "deferred" / f"{ISSUE}.json"
     assert stat.S_IMODE(file.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"origin": None},
+        {"origin": "manual"},
+        {"status": "READY", "generation": "ready-generation"},
+        {"status": "ERROR"},
+        {"generation": "unexpected"},
+        {"issue_date": "2026-12-09"},
+        {"first_day": "2026-12-08"},
+        {"last_day": "2026-12-21"},
+        {"streams": ["weather", "ensemble"]},
+        {"streams": ["weather", "weather"]},
+        {"backend_identity": api_weather_backend("http://wrong-backend.example.test")},
+        {"attempt_id": "morning-unrelated"},
+        {"snow_failed": "true"},
+    ],
+)
+def test_scheduled_lookup_rejects_other_receipts(tmp_path, plan, fields):
+    store = DeferredIssueStore(tmp_path)
+    assert _find_scheduled_deferral(store, plan) is None
+    assert not list(tmp_path.iterdir())
+    (tmp_path / "preprocessing_gateway.marker").touch()
+    receipt = _scheduled_receipt(tmp_path, plan, **fields)
+    assert _find_scheduled_deferral(store, plan) is None
+    with pytest.raises(ValueError, match="does not authorize"):
+        store.register_scheduled(plan, receipt)
+    assert not (tmp_path / "recap_weather" / "deferred").exists()
+
+
+def test_scheduled_lookup_keeps_the_registered_receipt_with_competing_attempts(tmp_path, plan):
+    store = DeferredIssueStore(tmp_path)
+    competing_plan = replace(plan, morning_attempt="morning-0")
+    registered_receipt = _scheduled_receipt(tmp_path, plan, snow_failed=True)
+    competing_receipt = _scheduled_receipt(tmp_path, competing_plan)
+    assert _find_scheduled_deferral(store, plan) == competing_receipt
+
+    store.register_scheduled(plan, registered_receipt)
+    restarted = DeferredIssueStore(tmp_path)
+    restarted.register_scheduled(plan, registered_receipt)
+    assert restarted.inspect_scheduled(ISSUE)[0] == plan
+    assert _find_scheduled_deferral(restarted, plan) == registered_receipt
+    with pytest.raises(ValueError, match="different frozen retry plan"):
+        restarted.register_scheduled(competing_plan, competing_receipt)
+
+    registered_receipt.unlink()
+    assert _find_scheduled_deferral(restarted, plan) is None
+    with pytest.raises(ValueError, match="does not authorize"):
+        restarted.inspect_scheduled(ISSUE)
+    assert competing_receipt.exists()
+
+
+def test_scheduled_registration_rejects_a_mismatched_name_or_symlink(tmp_path, plan):
+    store = DeferredIssueStore(tmp_path)
+    receipt = _scheduled_receipt(tmp_path, plan)
+    other = receipt.rename(receipt.with_name("morning-other.json"))
+    with pytest.raises(ValueError, match="does not authorize"):
+        store.register_scheduled(plan, other)
+    receipt.symlink_to(other)
+    assert _find_scheduled_deferral(store, plan) is None
+    with pytest.raises(ValueError, match="does not authorize"):
+        store.register_scheduled(plan, receipt)
+    assert store.inspect(ISSUE) is None
+
+
+def test_generic_staging_cannot_authorize_scheduled_dispatch(tmp_path, plan):
+    store = DeferredIssueStore(tmp_path)
+    receipt = _scheduled_receipt(tmp_path, plan)
+    store.register(plan, receipt)
+    assert store.inspect(ISSUE)[0] == plan
+    validate = Mock()
+    assert store.reserved_issue_dates(validate, scheduled=True) == ()
+    with pytest.raises(ValueError, match="was not registered"):
+        store.inspect_scheduled(ISSUE)
+    with pytest.raises(ValueError, match="different frozen retry plan"):
+        store.register_scheduled(plan, receipt)
+    forbidden = Mock()
+    with pytest.raises(ValueError, match="was not registered"):
+        _dispatch_scheduled(store, forbidden, forbidden)
+    validate.assert_not_called()
+    forbidden.assert_not_called()
+
+
+def test_batch_persists_verified_siblings_even_when_first_errored(tmp_path, plan):
+    sibling = replace(DAY, station="002")
+    plan = replace(plan, units=(DAY, PENTAD, sibling, LT))
+    store = DeferredIssueStore(tmp_path)
+    store.register_scheduled(plan, _scheduled_receipt(tmp_path, plan))
+    _ready(tmp_path, plan)
+    forbidden = Mock(side_effect=AssertionError("No weather refresh"))
+    batch = Mock(return_value={DAY: RecoveryResult.ERROR, sibling: RecoveryResult.VERIFIED})
+
+    result = _dispatch_scheduled(store, forbidden, batch, max_units=3)
+
+    assert (result.status, result.reason) == ("error", "recovery_failed")
+    assert result.outstanding == ((PENTAD, "scheduled"), (LT, "scheduled"), (DAY, "error"))
+    batch.assert_called_once_with(plan, (DAY, PENTAD, sibling), 30)
+    assert DeferredIssueStore(tmp_path).inspect_scheduled(ISSUE)[1] == result
+    assert _dispatch_scheduled(store, forbidden, forbidden) == result
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("interruption", ["deadline", "weather"])
+def test_finished_batch_is_recorded_before_next_child_is_admitted(tmp_path, plan, interruption):
+    sibling = replace(DAY, station="002")
+    plan = replace(plan, units=(DAY, PENTAD, sibling))
+    store = DeferredIssueStore(tmp_path)
+    store.register_scheduled(plan, _scheduled_receipt(tmp_path, plan))
+    _ready(tmp_path, plan)
+    elapsed = 0
+
+    def run_child(_plan, units, _seconds):
+        nonlocal elapsed
+        assert units == (DAY, PENTAD, sibling)
+        if interruption == "deadline":
+            elapsed = 31
+        else:
+            other_backend = api_weather_backend("http://other.example.test:8000")
+            _ready(tmp_path, plan, generation=f"{other_backend}.test-generation")
+        return {DAY: RecoveryResult.VERIFIED, sibling: RecoveryResult.VERIFIED}
+
+    forbidden = Mock(side_effect=AssertionError("No weather refresh"))
+    batch = Mock(side_effect=run_child)
+    result = _dispatch_scheduled(store, forbidden, batch, monotonic=lambda: elapsed)
+
+    assert result.status == "pending"
+    assert result.reason == ("budget" if interruption == "deadline" else "weather")
+    assert result.outstanding == ((PENTAD, "scheduled"),)
+    assert (
+        DeferredIssueStore(tmp_path).inspect_scheduled(ISSUE)[1].outstanding == result.outstanding
+    )
+    batch.assert_called_once()
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_cleanup_unconfirmed_is_distinct_and_blocks_future_maintenance(tmp_path, plan, ready):
+    store = DeferredIssueStore(tmp_path)
+    store.register_scheduled(plan, _scheduled_receipt(tmp_path, plan))
+    if ready:
+        _ready(tmp_path, plan)
+    unconfirmed = Mock(side_effect=ReplayCleanupUnconfirmed)
+    forbidden = Mock(side_effect=AssertionError("No other child can be started"))
+    refresh, batch = (forbidden, unconfirmed) if ready else (unconfirmed, forbidden)
+
+    result = _dispatch_scheduled(store, refresh, batch)
+
+    assert (result.status, result.reason) == ("error", "cleanup_unconfirmed")
+    assert result.outstanding == tuple((unit, "scheduled") for unit in plan.units)
+    restarted = DeferredIssueStore(tmp_path)
+    with pytest.raises(ReplayCleanupUnconfirmed):
+        restarted.reserved_issue_dates(forbidden, scheduled=True)
+    assert _dispatch_scheduled(restarted, forbidden, forbidden) == result
+    unconfirmed.assert_called_once()
+    forbidden.assert_not_called()
 
 
 def test_pending_work_rotates_and_verified_work_survives_restart(tmp_path, plan):

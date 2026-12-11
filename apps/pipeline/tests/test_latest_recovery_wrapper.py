@@ -10,7 +10,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def run_wrapper(tmp_path, settings="", fail="", locked=False, reuse=True, platform="Linux"):
+def run_wrapper(
+    tmp_path, settings="", fail="", locked=False, reuse=True, platform="Linux", options=()
+):
     # Copy the real wrapper but replace common helpers: no network/tunnel jobs.
     script = tmp_path / "run_latest_forecast_recovery.sh"
     script.write_text((ROOT / "bin" / script.name).read_text())
@@ -60,7 +62,10 @@ sys.exit(7 if fail and any(fail == arg for arg in args) else 0)
 """)
     docker.chmod(0o755)
     date = stubs / "date"
-    date.write_text('#!/bin/bash\necho date >> "$TEST_EVENTS"\necho 2026-11-17\n')
+    date.write_text(
+        '#!/bin/bash\n[ "$*" != +%F ] && exec /bin/date "$@"\n'
+        'echo date >> "$TEST_EVENTS"\necho 2026-11-17\n'
+    )
     date.chmod(0o755)
     lock = tmp_path / "data/intermediate_data/.latest_forecast_recovery.lock"
     if locked:
@@ -74,7 +79,8 @@ sys.exit(7 if fail and any(fail == arg for arg in args) else 0)
         PATH=f"{stubs}:{os.environ['PATH']}",
     )
     result = subprocess.run(
-        ["bash", str(script), str(config)] + (["--reuse-existing-tunnel"] if reuse else []),
+        ["bash", str(script), str(config), *options]
+        + (["--reuse-existing-tunnel"] if reuse else []),
         env=env,
         capture_output=True,
         text=True,
@@ -85,7 +91,8 @@ sys.exit(7 if fail and any(fail == arg for arg in args) else 0)
         if (tmp_path / "calls").exists()
         else []
     )
-    events = (tmp_path / "events").read_text().splitlines()
+    event_path = tmp_path / "events"
+    events = event_path.read_text().splitlines() if event_path.exists() else []
     return result, calls, events, lock
 
 
@@ -209,3 +216,23 @@ def test_both_enabled_share_date_and_lt_continues_after_ml_failure(tmp_path, fai
     assert "recover_latest_long_term.py" in calls[5]
     assert all(call[call.index("--forecast-date") + 1] == "2026-11-17" for call in calls)
     assert events == ["date"] and not lock.exists()
+
+
+def test_excluded_issue_dates_are_forwarded_to_each_producer_and_consumer(tmp_path):
+    options = ("--exclude-issue-date", "2026-11-15", "--exclude-issue-date", "2024-02-29")
+    result, calls, events, lock = run_wrapper(
+        tmp_path,
+        settings="ieasyhydroforecast_ml_long_term_supported_modes=month_0\n",
+        options=options,
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 6
+    assert all(call[-len(options) :] == list(options) for call in calls)
+    assert events == ["date"] and not lock.exists()
+
+
+@pytest.mark.parametrize("issue", ["2026-02-29", "2026-2-09", "2026-11-17T00:00", "0000-01-01"])
+def test_invalid_excluded_issue_date_runs_no_recovery(tmp_path, issue):
+    result, calls, events, lock = run_wrapper(tmp_path, options=("--exclude-issue-date", issue))
+    assert result.returncode == 2
+    assert not calls and not events and not lock.exists()

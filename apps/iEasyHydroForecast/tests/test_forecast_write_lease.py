@@ -2,9 +2,35 @@
 
 import subprocess
 import sys
+from datetime import date
 
 import pytest
-from forecast_write_lease import ForecastWriteBusy, forecast_write_lease
+from forecast_write_lease import (
+    ForecastWriteBusy,
+    forecast_write_lease,
+    maintenance_excluded_issue_dates,
+)
+
+_MAINTENANCE_EXCLUSIONS = "SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES"
+
+
+def test_maintenance_exclusions_are_exact_dates(monkeypatch):
+    monkeypatch.delenv(_MAINTENANCE_EXCLUSIONS, raising=False)
+    assert maintenance_excluded_issue_dates() == frozenset()
+    monkeypatch.setenv(_MAINTENANCE_EXCLUSIONS, "")
+    assert maintenance_excluded_issue_dates() == frozenset()
+
+    monkeypatch.setenv(_MAINTENANCE_EXCLUSIONS, "2026-12-10,2026-12-11")
+    assert maintenance_excluded_issue_dates() == frozenset({date(2026, 12, 10), date(2026, 12, 11)})
+
+
+@pytest.mark.parametrize(
+    "value", ["20261210", "2026-W50-4", "2026-02-30", "2026-12-10,", " 2026-12-10"]
+)
+def test_invalid_maintenance_exclusions_raise_before_use(monkeypatch, value):
+    monkeypatch.setenv(_MAINTENANCE_EXCLUSIONS, value)
+    with pytest.raises(ValueError, match=_MAINTENANCE_EXCLUSIONS):
+        maintenance_excluded_issue_dates()
 
 
 @pytest.mark.parametrize("provider,enabled", [("legacy", "true"), ("recap", "false")])

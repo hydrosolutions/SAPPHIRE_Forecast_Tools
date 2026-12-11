@@ -3,6 +3,7 @@
 import json
 import runpy
 import sys
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -155,6 +156,132 @@ def test_mixed_calendar_runs_due_model_and_preserves_delivery_status(
     assert run_cli("month_0", "2026-11-10") == int(not delivery_success)
     assert [call.kwargs["model_name"] for call in create.call_args_list] == ["LR_Base"]
     assert [call.kwargs["model_name"] for call in save.call_args_list] == ["LR_Base"]
+
+
+@pytest.mark.parametrize(
+    ("local_day", "issue_day", "months", "effective_issue"),
+    [
+        ("2026-11-05", 10, [11], "2026-11-05"),
+        ("2026-11-15", 10, [11], "2026-11-10"),
+        ("2026-11-16", 10, [11], None),
+        ("2024-03-01", 31, [2], "2024-02-29"),
+        ("2026-01-01", 31, [12], "2025-12-31"),
+    ],
+)
+def test_due_member_query_is_read_only_and_matches_operational_keys(
+    forecast_fixture, tmp_path, monkeypatch, capsys, local_day, issue_day, months, effective_issue
+):
+    make_mode, run_cli, _, _, save = forecast_fixture
+    make_mode("month_0", issue_day, {"LR_Base": months, "LR_SM": [6], "LR_SM_DT": months})
+    monkeypatch.setenv("ieasyhydroforecast_ml_long_term_supported_modes", "monthly,month_0")
+    files = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
+    expected = (
+        {model: effective_issue for model in ("LR_Base", "LR_SM_DT")} if effective_issue else {}
+    )
+
+    due = lt_schedule_query.query_due_members(date.fromisoformat(local_day))
+
+    assert due == (
+        {"month_0": {m: date.fromisoformat(d) for m, d in expected.items()}} if expected else {}
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["lt_schedule_query.py", "--due-members", "--today", local_day]
+    )
+    lt_schedule_query.main()
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
+        "due_members": {"month_0": expected} if expected else {}
+    }
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*.json")} == files
+
+    assert run_cli("month_0", local_day) == 0
+    assert {
+        call.kwargs["model_name"]: call.kwargs["forecast_df"]["date"].iloc[0].date().isoformat()
+        for call in save.call_args_list
+    } == expected
+
+
+@pytest.mark.parametrize(
+    ("station_selection", "local_day", "effective_issue"),
+    [
+        (["090001", 90002], "2026-11-05", "2026-11-05"),
+        ({"090001": {}, "90002": {}}, "2026-11-15", "2026-11-10"),
+    ],
+)
+def test_replay_keys_match_scheduled_raw_scope_without_io(
+    forecast_fixture, tmp_path, monkeypatch, capsys, station_selection, local_day, effective_issue
+):
+    import lt_recovery
+
+    make_mode, _, inputs, create, save = forecast_fixture
+    make_mode("month_0", ISSUE_DAY_10, {"LR_Base": [11], "LR_SM": [6], "Skilled Mean": [11]})
+    make_mode("quarter_1", ISSUE_DAY_10, {"SM_GBT_Norm": [11]})
+    quarter_path = tmp_path / "config" / "quarter_1.json"
+    quarter = json.loads(quarter_path.read_text())
+    quarter.update(horizon_type="quarter", forecast_horizon_months=3)
+    quarter_path.write_text(json.dumps(quarter))
+    (tmp_path / "stations.json").write_text(json.dumps({"stationsID": station_selection}))
+    monkeypatch.setenv(
+        "ieasyhydroforecast_ml_long_term_supported_modes", "monthly,month_0,quarter_1"
+    )
+    api = Mock(side_effect=AssertionError("Schedule query must not construct an API client"))
+    monkeypatch.setattr(lt_recovery, "build_postprocessing_client", api)
+    files = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
+
+    expected = [
+        {
+            "mode": mode,
+            "member": model,
+            "input_code": original,
+            "horizon_type": horizon,
+            "horizon_value": lead,
+            "code": canonical,
+            "date": effective_issue,
+            "model_type": model,
+            "valid_from": start,
+            "valid_to": end,
+        }
+        for mode, model, horizon, lead, start, end in (
+            ("month_0", "LR_Base", "month", 0, "2026-11-01", "2026-11-30"),
+            ("quarter_1", "SM_GBT_Norm", "quarter", 1, "2026-12-01", "2027-02-28"),
+        )
+        for original, canonical in (("090001", "90001"), ("90002", "90002"))
+    ]
+    assert lt_schedule_query.query_scheduled_replay_keys(date.fromisoformat(local_day)) == expected
+
+    monkeypatch.setattr(
+        sys, "argv", ["lt_schedule_query.py", "--replay-keys", "--today", local_day]
+    )
+    lt_schedule_query.main()
+    assert json.loads(capsys.readouterr().out) == {
+        "reference_date": local_day,
+        "replay_keys": expected,
+    }
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*.json")} == files
+    for operation in (api, inputs, create, save):
+        operation.assert_not_called()
+
+
+@pytest.mark.parametrize("collision", ["mode", "station"])
+def test_replay_keys_reject_duplicate_api_identity(
+    forecast_fixture, tmp_path, monkeypatch, collision
+):
+    make_mode, _, _, _, _ = forecast_fixture
+    make_mode("month_0", ISSUE_DAY_10, {"LR_Base": [11]})
+    make_mode("month_1", ISSUE_DAY_10, {"LR_Base": [11]})
+    monkeypatch.setenv("ieasyhydroforecast_ml_long_term_supported_modes", "month_0,month_1")
+    codes = ["090001"]
+    if collision == "station":
+        codes.append("90001")
+    else:
+        path = tmp_path / "config" / "month_1.json"
+        config = json.loads(path.read_text())
+        config["operational_month_lead_time"] = 0
+        path.write_text(json.dumps(config))
+    (tmp_path / "stations.json").write_text(json.dumps({"stationsID": codes}))
+    reason = "unique configured station codes" if collision == "station" else "duplicate raw API"
+
+    with pytest.raises(ValueError, match=reason):
+        lt_schedule_query.query_scheduled_replay_keys(date(2026, 11, 10))
 
 
 def test_due_model_with_undelivered_dependency_fails(forecast_fixture):

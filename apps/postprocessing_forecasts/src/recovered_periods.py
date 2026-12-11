@@ -15,6 +15,7 @@ import math
 import os
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pandas as pd
@@ -284,11 +285,10 @@ def _virtual_json_object(pairs):
     return result
 
 
-def _load_exact_virtual_config(config, code):
-    """Snapshot the target's ordered rules and the horizon's selected stations."""
+def _read_exact_virtual_instructions():
     filename = os.getenv("ieasyforecast_virtual_stations")
     if not filename:
-        return {}, frozenset()
+        return {}
     config_dir = Path(os.getenv("ieasyforecast_configuration_path", ""))
     try:
         with (config_dir / filename).open() as stream:
@@ -298,9 +298,10 @@ def _load_exact_virtual_config(config, code):
     instructions = document.get("virtualStations") if isinstance(document, dict) else None
     if not isinstance(instructions, dict):
         raise ValueError("Invalid virtualStations configuration")
-    if code not in instructions:
-        return {}, frozenset()
+    return instructions
 
+
+def _ordered_exact_virtual_rules(instructions, codes):
     order = {station: position for position, station in enumerate(instructions)}
     snapshot = {}
 
@@ -329,7 +330,14 @@ def _load_exact_virtual_config(config, code):
                     validate(contributor)
         snapshot[station] = rule
 
-    validate(code)
+    for code in codes:
+        if code in instructions and code not in snapshot:
+            validate(code)
+    return snapshot
+
+
+def _read_exact_virtual_selection(config):
+    config_dir = Path(os.getenv("ieasyforecast_configuration_path", ""))
     try:
         with (config_dir / os.getenv(config.station_selection_env, "")).open() as stream:
             selection = json.load(stream, object_pairs_hook=_virtual_json_object)
@@ -342,8 +350,67 @@ def _load_exact_virtual_config(config, code):
         type(station) not in (str, int) for station in stations
     ):
         raise ValueError(f"Invalid {config.name} station selection for virtual recovery")
-    selected_stations = frozenset(str(station) for station in stations)
+    return frozenset(str(station) for station in stations)
+
+
+def _load_exact_virtual_config(config, code):
+    """Snapshot the target's ordered rules and the horizon's selected stations."""
+    snapshot = _ordered_exact_virtual_rules(_read_exact_virtual_instructions(), (code,))
+    if not snapshot:
+        return {}, frozenset()
+    selected_stations = _read_exact_virtual_selection(config)
     return (snapshot, selected_stations) if code in selected_stations else ({}, frozenset())
+
+
+def plan_exact_issue_capabilities(config, day_models):
+    """Resolve eligible DAY inputs for each selected station before replay.
+
+    The DAY roster maps supported model names to their exact forecast keys.
+    A model is eligible at a selected virtual station if its own DAY key is
+    planned or all weighted contributors are available for that model. Native
+    contributor keys have to be selected for this horizon. Earlier virtual
+    stations may supply calculated inputs without appearing in the selection.
+    """
+    from postprocessing_operational import _read_station_codes
+
+    if config.name not in ("pentad", "decad"):
+        raise ValueError("Exact period planning requires a short-term forecast horizon")
+    if not isinstance(day_models, Mapping) or not day_models.keys() <= set(MODELS):
+        raise ValueError("Invalid exact DAY capability roster")
+    direct = {}
+    for model, codes in day_models.items():
+        if not isinstance(codes, (list, tuple)) or any(type(code) is not str for code in codes):
+            raise ValueError("Exact DAY capability requires string station codes")
+        direct[model] = set(codes)
+        if len(direct[model]) != len(codes):
+            raise ValueError("Duplicate station in exact DAY capability roster")
+
+    selected = _read_exact_virtual_selection(config)
+    ordinary = _read_station_codes(config)
+    if len(ordinary) != len(selected) or set(ordinary) != selected:
+        raise ValueError("Ordinary station selection is inconsistent for exact period planning")
+    instructions = _ordered_exact_virtual_rules(_read_exact_virtual_instructions(), ordinary)
+    codes = set(selected).union(*direct.values(), instructions)
+    for rule in instructions.values():
+        codes.update(rule["weightByStation"])
+    numeric_codes = {}
+    for code in codes:
+        if not code or code.strip() != code or not code.isprintable():
+            raise ValueError("Invalid station code for exact period planning")
+        if code.isascii() and code.isdecimal():
+            numeric = code.lstrip("0") or "0"
+            if numeric_codes.setdefault(numeric, code) != code:
+                raise ValueError("Ambiguous padded station aliases for exact period planning")
+
+    roster = {}
+    for model in sorted(direct):
+        available = direct[model].intersection(selected)
+        for station, rule in instructions.items():
+            if rule["weightByStation"].keys() <= available:
+                available.add(station)
+        for station in selected.intersection(available):
+            roster.setdefault(station, []).append(model)
+    return {station: tuple(roster[station]) for station in sorted(roster)}
 
 
 def _read_exact_virtual_member(
@@ -428,6 +495,67 @@ def _build_exact_product(config, issue, code, model, members, deadline):
             get_period_in_month_func=config.get_period_func,
         )
     return members.loc[members["model_short"].eq(model)]
+
+
+def plan_exact_issue_members(
+    config, issue, code, expected_ml_models, *, client, budget_seconds=300
+):
+    """Return exact product membership from verified sources for one configured station.
+
+    Call after the scheduled LR and exact DAY attempts. The caller supplies the
+    configured ML capabilities for this station, including computable virtual
+    members. Return None while one of those expected sources is incomplete.
+    LR contributes only to EM, which may qualify using skilled ML alone.
+    """
+    from postprocessing_operational import _read_station_codes
+
+    boundary_checks = {
+        "pentad": data_reader._is_pentad_boundary,
+        "decad": data_reader._is_decad_boundary,
+    }
+    if (
+        type(issue) is not dt.date
+        or config.name not in boundary_checks
+        or not boundary_checks[config.name](issue)
+    ):
+        raise ValueError("Issue is not a boundary for the requested horizon")
+    if code not in _read_station_codes(config):
+        raise ValueError("Station is outside the configured horizon")
+    if not math.isfinite(budget_seconds) or budget_seconds <= 0:
+        raise ValueError("Recovery budget must be finite and positive")
+
+    expected = sorted(set(expected_ml_models))
+    if not set(expected).issubset(MODELS):
+        raise ValueError("Unsupported exact ML source")
+    if not expected:
+        return {}
+
+    deadline = time.monotonic() + min(budget_seconds, 300)
+    instructions, selected = _load_exact_virtual_config(config, code)
+    sources = {}
+    for model in (*expected, "LR"):
+        member = _read_exact_member(client, config, issue, code, model, deadline)
+        if member is None and instructions:
+            member = _read_exact_virtual_member(
+                client, config, issue, code, model, deadline, instructions, selected
+            )
+        if member is None or member is _INCOMPLETE_EXACT_MEMBER:
+            if model != "LR":
+                return None
+        else:
+            sources[model] = member
+
+    planned = {model: (model,) for model in expected}
+    for model, source_models in (("NE", expected), ("EM", list(sources))):
+        inputs = pd.concat(
+            [sources[source_model] for source_model in source_models], ignore_index=True
+        )
+        frame = _build_exact_product(config, issue, code, model, inputs, deadline)
+        if frame is not None and not frame.empty:
+            if len(frame) != 1 or not _finite(frame.iloc[0]):
+                raise RuntimeError("Invalid exact ensemble membership")
+            planned[model] = tuple(sorted(_members(frame.iloc[0]["composition"])))
+    return planned
 
 
 def repair_exact_issue(
@@ -604,6 +732,7 @@ def consume_pending_recoveries(
     max_dates=3,
     budget_seconds=300,
     latest_only=False,
+    excluded_issue_dates=(),
 ):
     """Consume at most three issue dates; failures leave their audit pending.
 
@@ -641,6 +770,8 @@ def consume_pending_recoveries(
         )
         while not boundary_check(latest_issue):
             latest_issue -= dt.timedelta(days=1)
+        if latest_issue in excluded_issue_dates:
+            return result
     pending = []
     date_last_attempt = {}
     unit_last_attempt = {}
