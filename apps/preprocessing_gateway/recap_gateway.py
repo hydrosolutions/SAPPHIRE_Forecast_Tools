@@ -2,7 +2,7 @@
 
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from time import sleep
 
@@ -259,6 +259,7 @@ class RecapGateway:
         issue: date,
         *,
         required_last_day: date,
+        load_previous_control_codes: Callable[[], dict[str, set[str]]] | None = None,
     ) -> dict[str, pd.DataFrame]:
         """Return daily weather for every HRU from one complete Recap cycle."""
         hrus = tuple(control_hrus)
@@ -274,6 +275,10 @@ class RecapGateway:
             fallback = run_date != issue
             frames = {}
             try:
+                if fallback and load_previous_control_codes is not None:
+                    for hru, codes in load_previous_control_codes().items():
+                        expected_codes[hru].update(codes)
+                    load_previous_control_codes = None
                 for hru in hrus:
                     values = []
                     for era5, variable in _WEATHER.values():

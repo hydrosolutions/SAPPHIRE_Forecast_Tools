@@ -13,21 +13,25 @@ from recap_client import ApiDataUnavailableError
 ISSUE = date(2026, 12, 9)
 PREVIOUS = ISSUE - timedelta(days=1)
 STATIONS = {"control_a": "00001", "control_b": "00002"}
+PRIOR_CODES = {"P": "00003", "T": "00004"}
 
 
 class FakeRecap:
     def __init__(self):
         self.calls = []
         self.older_last_day = 10
-        self.nominal_second_available = False
+        self.missing_nominal_hrus = {"control_b"}
+        self.older_first_hru_codes = {12: (STATIONS["control_a"],)}
 
     def operational(
         self, *, hru_code, forecast_run_date, forecast_run_hour, ifs_variable_name, **_
     ):
         self.calls.append((forecast_run_date, forecast_run_hour, hru_code, ifs_variable_name))
         nominal = forecast_run_date == ISSUE
-        available = (nominal and (hru_code == "control_a" or self.nominal_second_available)) or (
-            forecast_run_date == PREVIOUS and forecast_run_hour == 12 and self.older_last_day
+        available = (nominal and hru_code not in self.missing_nominal_hrus) or (
+            forecast_run_date == PREVIOUS
+            and forecast_run_hour in self.older_first_hru_codes
+            and self.older_last_day
         )
         if not available:
             raise ApiDataUnavailableError(
@@ -36,13 +40,21 @@ class FakeRecap:
         last_day = ISSUE + timedelta(days=12 if nominal else self.older_last_day)
         dates = pd.date_range(PREVIOUS, last_day + timedelta(days=1), freq="6h", tz="UTC")[:-1]
         cycle = pd.Timestamp(datetime.combine(forecast_run_date, time(forecast_run_hour), UTC))
-        if ifs_variable_name == "tp":
-            value = 0.003 if nominal else 0.001
+        codes = (
+            self.older_first_hru_codes[forecast_run_hour]
+            if not nominal and hru_code == "control_a"
+            else (STATIONS[hru_code],)
+        )
+        if nominal:
+            precipitation, temperature = 0.003, 284.15
+        elif forecast_run_hour == 12:
+            precipitation, temperature = 0.001, 278.15
         else:
-            value = 284.15 if nominal else 278.15
+            precipitation, temperature = 0.002, 279.15
+        value = precipitation if ifs_variable_name == "tp" else temperature
         return pd.DataFrame(
             {
-                STATIONS[hru_code]: value,
+                **dict.fromkeys(codes, value),
                 "source": ["ifs" if day >= cycle else "era5_land" for day in dates],
                 "source_run": [cycle if day >= cycle else pd.NaT for day in dates],
             },
@@ -116,6 +128,18 @@ def _run():
     return exit_info.value.code
 
 
+def _write_prior_control(root, variables):
+    directory = root / "control"
+    directory.mkdir()
+    for variable in variables:
+        (directory / f"control_a_{variable}_control_member.csv").write_text(
+            f"date,{variable},code\n"
+            f"{PREVIOUS},1.0,{STATIONS['control_a']}\n"
+            f"{PREVIOUS},2.0,{PRIOR_CODES[variable]}\n"
+        )
+    return directory
+
+
 def test_operational_gateway_publishes_one_older_cycle_and_clears_stale_tail(gateway):
     root, recap, meteo = gateway
 
@@ -146,10 +170,100 @@ def test_operational_gateway_publishes_one_older_cycle_and_clears_stale_tail(gat
     assert not (root / "ensemble").exists()
 
 
+@pytest.mark.parametrize(
+    ("published_variables", "missing_at_noon"), [("PT", "P"), ("PT", "T"), ("P", "P"), ("T", "T")]
+)
+def test_prior_control_station_coverage_selects_the_complete_older_cycle(
+    gateway, published_variables, missing_at_noon
+):
+    root, recap, meteo = gateway
+    output = _write_prior_control(root, published_variables)
+    recap.missing_nominal_hrus.add("control_a")
+    all_codes = (STATIONS["control_a"], *PRIOR_CODES.values())
+    recap.older_first_hru_codes = {
+        12: tuple(code for code in all_codes if code != PRIOR_CODES[missing_at_noon]),
+        0: all_codes,
+    }
+
+    assert _run() == 0
+
+    assert recap.calls[:3] == [
+        (ISSUE, 0, "control_a", "tp"),
+        (PREVIOUS, 12, "control_a", "tp"),
+        (PREVIOUS, 12, "control_a", "2t"),
+    ]
+    assert len(meteo.batches) == 4
+    for variable, value in (("P", 8.0), ("T", 6.0)):
+        frame = pd.read_csv(
+            output / f"control_a_{variable}_control_member.csv", dtype={"code": str}
+        )
+        assert set(frame["code"]) == set(all_codes)
+        assert frame[variable].eq(value).all()
+        written = [
+            row
+            for batch in meteo.batches
+            for row in batch
+            if row["meteo_type"] == variable and row["value"] is not None
+        ]
+        assert {row["code"] for row in written} == {*all_codes, STATIONS["control_b"]}
+        assert {row["value"] for row in written} == {value}
+
+
+def test_older_cycles_missing_previously_published_stations_leave_outputs_untouched(gateway):
+    root, recap, meteo = gateway
+    output = _write_prior_control(root, "PT")
+    existing = {path: path.read_bytes() for path in output.iterdir()}
+    recap.missing_nominal_hrus.add("control_a")
+    recap.older_first_hru_codes[0] = recap.older_first_hru_codes[12]
+
+    assert _run() == 1
+
+    assert recap.calls == [
+        (ISSUE, 0, "control_a", "tp"),
+        (PREVIOUS, 12, "control_a", "tp"),
+        (PREVIOUS, 12, "control_a", "2t"),
+        (PREVIOUS, 0, "control_a", "tp"),
+        (PREVIOUS, 0, "control_a", "2t"),
+    ]
+    assert {path: path.read_bytes() for path in output.iterdir()} == existing
+    assert not meteo.batches
+
+
+@pytest.mark.parametrize(
+    "malformed_csv",
+    [
+        "invalid column\nprivate-data\n",
+        "date,P,code\n",
+        "date,P,code\n2026-12-08,1,private-data,extra\n",
+        "date,P,code\n2026-12-08,1,\n",
+        'date,P,code\n2026-12-08,1,"private-data\n',
+    ],
+)
+def test_fallback_rejects_malformed_prior_control_without_disclosing_contents(
+    gateway, caplog, malformed_csv
+):
+    root, recap, meteo = gateway
+    output = _write_prior_control(root, "T")
+    invalid = output / "control_a_P_control_member.csv"
+    invalid.write_text(malformed_csv)
+    existing = {path: path.read_bytes() for path in output.iterdir()}
+    recap.missing_nominal_hrus.add("control_a")
+
+    assert _run() == 1
+
+    assert recap.calls == [(ISSUE, 0, "control_a", "tp")]
+    assert {path: path.read_bytes() for path in output.iterdir()} == existing
+    assert not meteo.batches
+    assert "Unable to verify previously published control CSVs" in caplog.text
+    assert "private-data" not in caplog.text
+
+
 @pytest.mark.parametrize("ensembles_required", [False, True])
 def test_usable_issue_day_weather_retains_its_full_tail(gateway, monkeypatch, ensembles_required):
     root, recap, meteo = gateway
-    recap.nominal_second_available = True
+    recap.missing_nominal_hrus.clear()
+    (root / "control").mkdir()
+    (root / "control" / "control_a_P_control_member.csv").write_text("malformed previous weather\n")
     ensemble = Mock(
         return_value=pd.DataFrame(
             {
@@ -197,9 +311,11 @@ def test_strict_operational_models_leave_existing_outputs_when_cycles_are_exhaus
 ):
     root, recap, meteo = gateway
     monkeypatch.setenv(setting, value)
-    (root / "control").mkdir()
-    existing = root / "control" / "control_a_P_control_member.csv"
-    existing.write_text("previous weather\n")
+    output = root / "control"
+    output.mkdir()
+    existing = output / "control_a_P_control_member.csv"
+    prior = f"date,P,code\n{PREVIOUS},1.0,{STATIONS['control_a']}\n"
+    existing.write_text(prior)
 
     assert _run() == 1
 
@@ -208,8 +324,8 @@ def test_strict_operational_models_leave_existing_outputs_when_cycles_are_exhaus
         (PREVIOUS, 12),
         (PREVIOUS, 0),
     }
-    assert list((root / "control").iterdir()) == [existing]
-    assert existing.read_text() == "previous weather\n"
+    assert list(output.iterdir()) == [existing]
+    assert existing.read_text() == prior
     assert not meteo.batches
 
 

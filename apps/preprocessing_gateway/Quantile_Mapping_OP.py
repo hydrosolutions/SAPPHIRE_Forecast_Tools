@@ -57,6 +57,7 @@
 # --------------------------------------------------------------------
 # Import Libraries
 # --------------------------------------------------------------------
+import csv
 import errno
 import json
 import logging
@@ -821,6 +822,36 @@ def _prepare_mapped_control(raw, precipitation, temperature, issue, required_las
     return precipitation, temperature
 
 
+def _previous_control_codes(output_path: str, hrus: list[str]) -> dict[str, set[str]]:
+    """Collect exact station names from the last published control P/T files."""
+    codes_by_hru: dict[str, set[str]] = {hru: set() for hru in hrus}
+    for hru in hrus:
+        for variable in ("P", "T"):
+            path = os.path.join(output_path, f"{hru}_{variable}_control_member.csv")
+            try:
+                with open(path, encoding="utf-8", newline="") as control_file:
+                    rows = csv.reader(control_file, strict=True)
+                    header = next(rows, [])
+                    if len(header) != 3 or set(header) != {"date", variable, "code"}:
+                        raise csv.Error
+                    code_column = header.index("code")
+                    file_codes = set()
+                    for row in rows:
+                        if len(row) != len(header) or not row[code_column].strip():
+                            raise csv.Error
+                        file_codes.add(row[code_column])
+                    if not file_codes:
+                        raise csv.Error
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError, csv.Error):
+                raise RecapForcingError(
+                    "Unable to verify previously published control CSVs"
+                ) from None
+            codes_by_hru[hru].update(file_codes)
+    return codes_by_hru
+
+
 def _publish_control_member(output_path, hru, precipitation, temperature, forecast_date, recap):
     """Write the ordinary control member files and meteo API records for one HRU."""
     precipitation.to_csv(os.path.join(output_path, f"{hru}_P_control_member.csv"), index=False)
@@ -1000,6 +1031,9 @@ def main(forecast_date=None):
                 spinup_start,
                 forecast_date,
                 required_last_day=required_last_day,
+                load_previous_control_codes=lambda: _previous_control_codes(
+                    OUTPUT_PATH_CM, control_member_hrus
+                ),
             )
         except RecapForcingError as exc:
             logger.error("Recap control member download failed: %s", exc)

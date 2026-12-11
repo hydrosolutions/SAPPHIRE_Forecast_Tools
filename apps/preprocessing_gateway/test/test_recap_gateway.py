@@ -117,11 +117,17 @@ def test_rejects_a_partial_weather_day_with_missing_basin_values(recap):
 def test_operational_control_selection_keeps_nominal_conversion_and_geometry(recap):
     export = recap.client.ecmwf.operational
     export.side_effect = _control_export
+    load_previous = Mock(return_value={"control": {"00023"}})
 
     result = recap.select_operational_control_weather(
-        ["control"], YESTERDAY, ISSUE, required_last_day=DAY_11
+        ["control"],
+        YESTERDAY,
+        ISSUE,
+        required_last_day=DAY_11,
+        load_previous_control_codes=load_previous,
     )
 
+    load_previous.assert_not_called()
     assert list(result) == ["control"]
     assert result["control"].to_dict("records") == [
         {"date": day, "code": "00014", "P": 4.0, "T": 5.0}
@@ -168,10 +174,16 @@ def test_operational_control_restarts_all_hrus_and_keeps_observed_geometries(rec
 
     export = recap.client.ecmwf.operational
     export.side_effect = fetch
+    load_previous = Mock(return_value={"first": {"00014"}})
     result = recap.select_operational_control_weather(
-        ["first", "second"], YESTERDAY, ISSUE, required_last_day=DAY_11
+        ["first", "second"],
+        YESTERDAY,
+        ISSUE,
+        required_last_day=DAY_11,
+        load_previous_control_codes=load_previous,
     )
 
+    load_previous.assert_called_once_with()
     assert list(result) == ["first", "second"]
     assert result["first"].P.eq(4.0).all()
     assert result["second"].P.eq(4.0).all()
