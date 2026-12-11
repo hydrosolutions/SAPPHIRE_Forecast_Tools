@@ -2,7 +2,7 @@
 
 import logging
 import os
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from time import sleep
@@ -175,6 +175,79 @@ def _weather_frame(p_raw: pd.DataFrame, t_raw: pd.DataFrame) -> pd.DataFrame:
     return paired
 
 
+def _control_values(raw: pd.DataFrame, fallback_cycle: datetime | None) -> pd.DataFrame:
+    if not isinstance(raw, pd.DataFrame) or not isinstance(raw.index, pd.DatetimeIndex):
+        raise RecapForcingError("Recap control weather has no datetime index")
+    if raw.index.hasnans or not raw.index.is_unique or not raw.columns.is_unique:
+        raise RecapForcingError("Recap control weather has invalid timestamps or duplicate columns")
+
+    index = pd.to_datetime(raw.index, utc=True)
+    if not index.equals(index.floor("h")):
+        raise RecapForcingError("Recap control weather has timestamps outside the hourly grid")
+    values = drop_provenance(raw)
+    values.columns = values.columns.astype(str)
+    if not len(values.columns) or not values.columns.is_unique:
+        raise RecapForcingError("Recap control weather has missing or duplicate geometry names")
+
+    if fallback_cycle is not None and not raw.empty:
+        if not {"source", "source_run"} <= set(raw.columns):
+            raise RecapForcingError("Recap fallback control weather has no cycle provenance")
+        tail = raw.loc[index >= fallback_cycle, ["source", "source_run"]]
+        if not tail["source"].eq("ifs").fillna(False).all():
+            raise RecapForcingError("Recap fallback control weather has a non-IFS forecast source")
+        for value in tail["source_run"].unique():
+            try:
+                source_cycle = pd.Timestamp(value)
+            except (ValueError, TypeError, OverflowError):
+                raise RecapForcingError(
+                    "Recap fallback weather has invalid cycle provenance"
+                ) from None
+            if (
+                pd.isna(source_cycle)
+                or source_cycle.utcoffset() != timedelta(0)
+                or source_cycle != fallback_cycle
+            ):
+                raise RecapForcingError("Recap fallback weather does not match the requested cycle")
+
+    numeric = values.apply(pd.to_numeric, errors="coerce")
+    if (numeric.isna() & values.notna()).any(axis=None):
+        raise RecapForcingError("Recap control weather has nonnumeric geometry values")
+    numeric.index = index.tz_convert(None)
+    return numeric.sort_index()
+
+
+def _covered_control_weather(
+    p_values, t_values, issue, required_last_day, *, truncate_tail: bool
+) -> pd.DataFrame:
+    p = (_aggregate_days(p_values, accumulate=True) * 1000).replace([np.inf, -np.inf], np.nan)
+    t = (_aggregate_days(t_values, accumulate=False) - 273.15).replace([np.inf, -np.inf], np.nan)
+    dates = p.index.union(t.index)
+    paired = p.reindex(dates).notna() & t.reindex(dates).notna()
+    first_day = issue - timedelta(days=1)
+    required = paired.reindex(pd.date_range(first_day, required_last_day), fill_value=False)
+    if not required.all(axis=None):
+        raise _InsufficientWeatherCoverage(
+            f"Recap control weather lacks complete daily forcing from {first_day} through {required_last_day}"
+        )
+
+    if required_last_day == issue + timedelta(days=_MIN_WEATHER_LEAD_DAYS):
+        final_day = pd.Timestamp(required_last_day) + pd.Timedelta(days=1)
+        incomplete = ~paired.reindex([final_day], fill_value=False).iloc[0]
+        for values in (p_values, t_values):
+            later = values.loc[values.index >= final_day + pd.Timedelta(days=1), incomplete]
+            if later.replace([np.inf, -np.inf], np.nan).notna().any(axis=None):
+                raise _InsufficientWeatherCoverage(
+                    f"Recap control weather has an interior gap on {final_day.date()}"
+                )
+    if truncate_tail:
+        complete = paired.reindex(pd.date_range(first_day, dates.max()), fill_value=False).all(
+            axis=1
+        )
+        last_day = complete.index[complete.cummin()][-1]
+        p, t = p.loc[:last_day], t.loc[:last_day]
+    return _paired_weather(p, t)
+
+
 def _verify_weather_provenance(raw: pd.DataFrame, cycle: datetime) -> None:
     if not raw.columns.is_unique or not {"source", "source_run"}.issubset(raw.columns):
         raise RecapForcingError("Recap weather export has missing or ambiguous provenance columns")
@@ -272,6 +345,89 @@ class RecapGateway:
         if not host.startswith("https://"):
             raise ValueError("SAPPHIRE_RECAP_DG_URL must use HTTPS")
         self.client = RecapClient(ApiClientConfig(base_url=host, api_key=api_key, timeout_s=90))
+
+    def _export_operational_control(self, **kwargs) -> pd.DataFrame:
+        try:
+            return self.client.ecmwf.operational(**kwargs)
+        except ApiDataUnavailableError as exc:
+            # The SDK decides this exception type from the JSON body alone.
+            if exc.status_code not in (400, 404):
+                raise RecapForcingError(
+                    f"Recap operational control download failed (HTTP {exc.status_code})"
+                ) from None
+            raise
+
+    def select_operational_control_weather(
+        self,
+        control_hrus: Sequence[str],
+        start: date,
+        issue: date,
+        *,
+        required_last_day: date,
+        load_previous_control_codes: Callable[[], dict[str, set[str]]] | None = None,
+    ) -> dict[str, pd.DataFrame]:
+        """Return daily weather for every HRU from one complete Recap cycle."""
+        hrus = tuple(control_hrus)
+        if not hrus or not all(hrus) or len(set(hrus)) != len(hrus):
+            raise ValueError("Recap control weather requires distinct nonempty HRUs")
+        yesterday = issue - timedelta(days=1)
+        if start > yesterday or required_last_day < issue + timedelta(days=_MIN_WEATHER_LEAD_DAYS):
+            raise ValueError("Invalid Recap control weather coverage window")
+
+        expected_codes: dict[str, set[str]] = {hru: set() for hru in hrus}
+        for run_date, run_hour in ((issue, 0), (yesterday, 12), (yesterday, 0)):
+            cycle = datetime.combine(run_date, time(run_hour), tzinfo=UTC)
+            fallback = run_date != issue
+            frames = {}
+            try:
+                if fallback and load_previous_control_codes is not None:
+                    for hru, codes in load_previous_control_codes().items():
+                        expected_codes[hru].update(codes)
+                    load_previous_control_codes = None
+                for hru in hrus:
+                    values = []
+                    for era5, variable in _WEATHER.values():
+                        raw = _download(
+                            self._export_operational_control,
+                            f"operational weather {variable}",
+                            hru_code=hru,
+                            start_date=start,
+                            era5_variable_name=era5,
+                            ifs_variable_name=variable,
+                            forecast_run_date=run_date,
+                            forecast_run_hour=run_hour,
+                        )
+                        numeric = _control_values(raw, cycle if fallback else None)
+                        expected_codes[hru].update(numeric.columns)
+                        values.append(numeric)
+                    p_values, t_values = values
+                    codes = set(p_values.columns)
+                    if codes != set(t_values.columns):
+                        raise RecapForcingError(
+                            "Recap precipitation and temperature cover different geometries"
+                        )
+                    if not expected_codes[hru] <= codes:
+                        raise _InsufficientWeatherCoverage(
+                            "Recap control weather is missing previously observed geometries"
+                        )
+                    frames[hru] = _covered_control_weather(
+                        p_values, t_values, issue, required_last_day, truncate_tail=fallback
+                    )
+            except (_MissingExport, _InsufficientWeatherCoverage) as exc:
+                logger.info("Rejected Recap control cycle %s (%s)", cycle.isoformat(), exc)
+                continue
+            except RecapForcingError:
+                raise
+            except Exception as exc:
+                raise RecapForcingError(
+                    f"Recap control weather failed ({type(exc).__name__})"
+                ) from None
+            logger.info("Selected Recap control cycle %s for issue %s", cycle.isoformat(), issue)
+            return frames
+
+        raise RecapWeatherUnavailable(
+            f"No Recap control cycle supplies issue {issue} through {required_last_day}"
+        )
 
     def _control_exports(self, hru: str, start: date, run_date: date, run_hour: int):
         for era5, variable in _WEATHER.values():
