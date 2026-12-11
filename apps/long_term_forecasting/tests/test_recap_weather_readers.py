@@ -4,6 +4,7 @@ import fcntl
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import data_interface
 import pandas as pd
@@ -169,3 +170,39 @@ def test_database_uses_actual_client_endpoint_after_configuration_change(state, 
     interface.client.base_url = "http://other.example.test:8000"
     with pytest.raises(WeatherNotReady, match="backend"):
         interface.get_base_data("hru", recap_weather=WeatherReadRequest(ISSUE, FIRST, LAST))
+
+
+def test_operational_forecast_reads_verified_weather_for_actual_date(state, monkeypatch):
+    import run_forecast as runner
+
+    _publish(state)
+    monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE", ISSUE.isoformat())
+    monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_LAST_DAY", LAST.isoformat())
+    monkeypatch.setattr(runner.sl, "load_environment", lambda: None)
+    monkeypatch.setattr(runner, "SAPPHIRE_API_AVAILABLE", True)
+    monkeypatch.setattr(runner, "get_today", lambda: pd.Timestamp(ISSUE))
+    monkeypatch.setattr(runner, "_read_station_codes", lambda: ["42"])
+    monkeypatch.setattr(runner.time, "sleep", lambda _: None)
+    forecast_config = Mock()
+    forecast_config.get_models_to_run.return_value = ["LR_Base"]
+    forecast_config.get_model_execution_order.return_value = ["LR_Base"]
+    forecast_config.get_forcing_HRU.return_value = "hru"
+    forecast_config.get_model_dependencies.return_value = {}
+    monkeypatch.setattr(runner, "ForecastConfig", lambda: forecast_config)
+    # Operational scheduling can snap a late run's product date to the nominal day.
+    nominal = pd.Timestamp(ISSUE) - pd.Timedelta(days=2)
+    monkeypatch.setattr(runner, "check_valid_forecast_issue_date", Mock(return_value=nominal))
+    run_model = Mock(return_value=True)
+    monkeypatch.setattr(runner, "run_single_model", run_model)
+
+    def read_meteo(meteo_type, *, skip, code, **kwargs):
+        _assert_reader_lease(state)
+        return pd.DataFrame() if skip else pd.DataFrame({"date": DATES, "code": code, "value": 2.0})
+
+    interface = _db(monkeypatch, read_meteo)
+    monkeypatch.setattr(runner, "DataInterfaceDB", lambda station_codes: interface)
+
+    assert runner.run_forecast()
+    model_inputs = run_model.call_args.kwargs
+    assert model_inputs["issue_date"] == nominal
+    assert model_inputs["temporal_data"][["P", "T"]].eq(2.0).all(axis=None)

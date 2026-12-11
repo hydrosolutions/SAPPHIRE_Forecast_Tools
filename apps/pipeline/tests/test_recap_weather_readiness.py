@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pipeline_docker as pipeline
 import pytest
+from luigi.execution_summary import LuigiStatusCode
 from recap_weather_state import (
     DEFAULT_WEATHER_API_URL,
     RecapWeatherState,
@@ -118,6 +119,14 @@ def test_attempt_receipts_are_distinct_and_do_not_satisfy_readiness(staged, monk
         "publish_recap_weather.py",
         "--issue-date",
         "2026-12-10",
+        "--first-day",
+        "2026-12-09",
+        "--last-day",
+        "2026-12-20",
+        "--streams",
+        "weather",
+        "--backend-identity",
+        BACKEND,
     ]
     assert str(mounted) in [volume["bind"] for volume in child.call_args.kwargs["volumes"].values()]
 
@@ -185,3 +194,199 @@ def test_attempt_rejects_path_traversal_before_running_container(staged, monkeyp
         task.run()
 
     child.assert_not_called()
+
+
+def test_snow_failure_retains_deferred_weather_receipt(staged, monkeypatch):
+    task, _ = _attempt(monkeypatch, "snow-failed", 76)
+
+    with pytest.raises(RuntimeError, match="Snow processing failed for deferred Recap issue"):
+        task.run()
+
+    assert not task.complete()
+    assert _receipt(task) == {
+        **task._scope(),
+        "status": "DEFERRED",
+        "generation": None,
+        "snow_failed": True,
+    }
+
+
+def test_deferred_attempt_cannot_complete_from_a_prior_ready_generation(staged, monkeypatch):
+    _, state = staged
+    _publish(state)
+    morning, _ = _attempt(monkeypatch, "morning-deferred", 75)
+    morning.run()
+
+    assert pipeline.get_gateway_dependency(recap_request=REQUEST).complete()
+    assert not morning.clone(pipeline.ExternalRecapWeatherReady).complete()
+
+
+@pytest.fixture
+def operational(staged, monkeypatch):
+    pipeline.luigi.task_register.Register.clear_instance_cache()
+    mounted, state = staged
+    monkeypatch.setenv("SAPPHIRE_RECAP_SCHEDULED_WEATHER", "true")
+    monkeypatch.setenv("SAPPHIRE_RECAP_COORDINATED_WEATHER", "true")
+    monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_INVENTORY", "weather-inventory.json")
+    monkeypatch.setenv("ieasyhydroforecast_available_ML_models", "TFT,TIDE")
+    monkeypatch.setattr(pipeline, "bishkek_issue_date", lambda: ISSUE)
+    for task_type, target in (
+        (pipeline.RunPreprocessingGatewayWorkflow, "gateway.log"),
+        (pipeline.PreprocessingRunoff, "runoff.log"),
+        (pipeline.LinearRegression, "lr.log"),
+        (pipeline.RunMLModel, "ml.log"),
+        (pipeline.RunLongTermForecast, "lt.log"),
+    ):
+        monkeypatch.setattr(
+            task_type,
+            "output",
+            lambda self, target=target: pipeline.luigi.LocalTarget(str(mounted / target)),
+        )
+    monkeypatch.setattr(
+        pipeline.RunPreprocessingGatewayWorkflow,
+        "docker_logs_file_path",
+        str(mounted / "gateway_workflow.log"),
+    )
+    yield mounted, state
+    pipeline.luigi.task_register.Register.clear_instance_cache()
+
+
+@pytest.mark.parametrize("child_exit", [0, 75])
+def test_scheduled_gateway_ignores_stale_markers_and_keeps_independent_tasks(
+    operational, monkeypatch, child_exit
+):
+    mounted, state = operational
+    stale_marker = Path(pipeline.get_marker_filepath("preprocessing_gateway", ISSUE))
+    stale_marker.write_text("stale legacy gateway marker")
+    (mounted / "gateway.log").write_text("stale workflow output")
+    backend = api_weather_backend("http://api-gateway:8000")
+
+    def invoke(**kwargs):
+        assert kwargs["network"] == "sapphire_sapphire-network"
+        assert "SAPPHIRE_API_URL=http://api-gateway:8000" in kwargs["environment"]
+        assert kwargs["command"][-2:] == ["--backend-identity", backend]
+        if child_exit == 0:
+            _publish(state, backend=backend)
+        return "gateway", child_exit, ""
+
+    gateway_child = Mock(side_effect=invoke)
+    monkeypatch.setattr(
+        pipeline.RecapWeatherPublicationAttempt, "run_docker_container", gateway_child
+    )
+    morning = pipeline.RunPreprocessingGatewayWorkflow()
+    assert not morning.complete()
+    result = pipeline.luigi.build([morning], local_scheduler=True, detailed_summary=True)
+    gateway_child.assert_called_once()
+    attempt = morning.requires()
+    assert attempt.issue_date == ISSUE
+    assert attempt.first_day == FIRST
+    assert attempt.last_day == LAST
+    assert attempt.attempt_id.startswith("morning-")
+    assert result.status == (
+        LuigiStatusCode.SUCCESS if child_exit == 0 else LuigiStatusCode.NOT_RUN
+    )
+    assert _receipt(attempt)["status"] == ("READY" if child_exit == 0 else "DEFERRED")
+    assert morning.complete() is (child_exit == 0)
+    assert (mounted / "gateway_workflow.log").exists() is (child_exit == 0)
+    assert stale_marker.read_text() == "stale legacy gateway marker"
+
+    def run_child(self):
+        with self.output().open("w") as stream:
+            stream.write("ran")
+
+    for task_type in (
+        pipeline.PreprocessingRunoff,
+        pipeline.LinearRegression,
+        pipeline.RunMLModel,
+        pipeline.RunLongTermForecast,
+    ):
+        monkeypatch.setattr(task_type, "run", run_child)
+    ml = pipeline.RunMLModel(model_type="TFT", prediction_mode="DECAD")
+    lt = pipeline.RunLongTermForecast(forecast_mode="month_0")
+    lr = pipeline.LinearRegression(prediction_mode="DECAD")
+    forecasts = pipeline.luigi.build([ml, lt, lr], local_scheduler=True, detailed_summary=True)
+    assert forecasts.status == (
+        LuigiStatusCode.SUCCESS if child_exit == 0 else LuigiStatusCode.MISSING_EXT
+    )
+    assert (mounted / "runoff.log").read_text() == "ran"
+    assert (mounted / "lr.log").read_text() == "ran"
+    assert ml.output().exists() is (child_exit == 0)
+    assert lt.output().exists() is (child_exit == 0)
+
+
+def test_scheduled_ml_and_lt_pass_the_verified_route_and_issue_to_children(
+    operational, monkeypatch
+):
+    _, state = operational
+    backend = api_weather_backend("http://api-gateway:8000")
+    _publish(state, backend=backend)
+
+    monkeypatch.setattr(
+        pipeline.DockerTaskBase,
+        "execute_with_retries",
+        lambda self, invoke: (invoke(1), ("Success", "done"))[1],
+    )
+    child = Mock(return_value=("container", 0, ""))
+    monkeypatch.setattr(pipeline.DockerTaskBase, "run_docker_container", child)
+
+    ml = pipeline.RunMLModel(model_type="TFT", prediction_mode="DECAD")
+    lt = pipeline.RunLongTermForecast(forecast_mode="month_0")
+    for task in (ml, lt):
+        _, weather = task.requires()
+        assert weather.issue_date == ISSUE and weather.backend_identity == backend
+        assert weather.complete()
+        task.run()
+        options = child.call_args.kwargs
+        assert options["network"] == "sapphire_sapphire-network"
+        assert "SAPPHIRE_API_URL=http://api-gateway:8000" in options["environment"]
+        assert f"SAPPHIRE_RECAP_WEATHER_ISSUE_DATE={ISSUE}" in options["environment"]
+    assert f"SAPPHIRE_RECAP_WEATHER_LAST_DAY={LAST}" in child.call_args.kwargs["environment"]
+
+    dated = pipeline.RunLongTermForecast(forecast_mode="month_0", issue_date=FIRST.isoformat())
+    assert dated.requires() == []
+    dated.run()
+    options = child.call_args.kwargs
+    assert options["command"][-3:] == ["--today", FIRST.isoformat(), "--recover"]
+    assert not any(key.startswith("SAPPHIRE_RECAP_WEATHER_") for key in options["environment"])
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("SAPPHIRE_RECAP_SCHEDULED_WEATHER", "false"),
+        ("SAPPHIRE_RECAP_COORDINATED_WEATHER", "false"),
+        ("SAPPHIRE_RECAP_WEATHER_INVENTORY", ""),
+        ("ieasyhydroforecast_organization", "tjhm"),
+        ("SAPPHIRE_DG_PROVIDER", "legacy"),
+        ("SAPPHIRE_API_ENABLED", "false"),
+        ("SAPPHIRE_SYNC_MODE", "maintenance"),
+        ("ieasyhydroforecast_run_CM_models", "True"),
+        ("ieasyhydroforecast_ensemble_forcing_required", "true"),
+        ("SAPPHIRE_API_URL", "https://other.example.test"),
+    ],
+)
+def test_operational_weather_gate_is_limited_to_control_only_recap(
+    operational, monkeypatch, setting, value
+):
+    monkeypatch.setenv(setting, value)
+    assert isinstance(
+        pipeline.RunPreprocessingGatewayWorkflow().requires(),
+        pipeline.PreprocessingGatewayQuantileMapping,
+    )
+
+
+def test_explicit_stage_keeps_its_configured_host_route_when_scheduled_weather_is_enabled(
+    operational, monkeypatch
+):
+    _, state = operational
+    _publish(state)
+    attempt, child = _attempt(monkeypatch, "manual-stage", 0)
+
+    attempt.run()
+
+    assert _receipt(attempt)["backend_identity"] == BACKEND
+    assert child.call_args.kwargs["command"][-2:] == ["--backend-identity", BACKEND]
+    assert "network" not in child.call_args.kwargs
+    assert not any(
+        value.startswith("SAPPHIRE_API_URL=") for value in child.call_args.kwargs["environment"]
+    )

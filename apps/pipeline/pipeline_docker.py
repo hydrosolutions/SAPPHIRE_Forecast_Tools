@@ -17,7 +17,10 @@ import os
 import platform
 import re
 import time
+from functools import cached_property
 from typing import Any
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import docker
 import luigi
@@ -39,6 +42,9 @@ ORGANIZATION = env.get("ieasyhydroforecast_organization")
 SAPPHIRE_DG_HOST = env.get("SAPPHIRE_DG_HOST")
 RUN_ML_MODELS = env.get("ieasyhydroforecast_run_ML_models")
 RUN_CM_MODELS = env.get("ieasyhydroforecast_run_CM_models")
+
+_RECAP_API_URL = "http://api-gateway:8000"
+_RECAP_API_NETWORK = "sapphire_sapphire-network"
 
 
 # Function to convert a relative path to an absolute path
@@ -208,6 +214,10 @@ class DockerTaskBase(pu.TimeoutMixin, luigi.Task):
 
     # Log file path
     docker_logs_file_path = None
+
+    @cached_property
+    def operational_recap_request(self):
+        return _operational_recap_weather_request()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -485,6 +495,60 @@ def _recap_intermediate_path():
     return get_bind_path(path)
 
 
+def _operational_recap_weather_enabled():
+    if env.get("SAPPHIRE_RECAP_SCHEDULED_WEATHER", "").strip().lower() != "true":
+        return False
+
+    from recap_weather_state import DEFAULT_WEATHER_API_URL, uses_recap_weather
+
+    return (
+        env.get("SAPPHIRE_RECAP_COORDINATED_WEATHER", "").strip().lower() == "true"
+        and bool(env.get("SAPPHIRE_RECAP_WEATHER_INVENTORY", "").strip())
+        and env.get("ieasyhydroforecast_organization", "").strip().lower() == "kghm"
+        and uses_recap_weather(
+            env.get("SAPPHIRE_DG_PROVIDER"), env.get("ieasyhydroforecast_organization")
+        )
+        and env.get("SAPPHIRE_SYNC_MODE", "operational").strip().lower() == "operational"
+        and env.get("SAPPHIRE_API_ENABLED", "true").lower() == "true"
+        and env.get("SAPPHIRE_API_URL", DEFAULT_WEATHER_API_URL).rstrip("/")
+        in (DEFAULT_WEATHER_API_URL, _RECAP_API_URL)
+        and all(
+            env.get(flag, "").strip().lower() != "true"
+            for flag in (
+                "ieasyhydroforecast_run_CM_models",
+                "ieasyhydroforecast_ensemble_forcing_required",
+            )
+        )
+    )
+
+
+def bishkek_issue_date():
+    return datetime.datetime.now(ZoneInfo("Asia/Bishkek")).date()
+
+
+def _operational_recap_weather_request():
+    if not _operational_recap_weather_enabled():
+        return None
+
+    from recap_weather_state import api_weather_backend
+
+    issue = bishkek_issue_date()
+    # ARIMA currently reads the full DECAD forcing window without final-day imputation.
+    models = env.get("ieasyhydroforecast_available_ML_models", "").split(",")
+    impute_last_day = (
+        "ARIMA" not in models
+        and env.get("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true").lower() == "true"
+    )
+    return {
+        "issue_date": issue,
+        "first_day": issue - datetime.timedelta(days=1),
+        "last_day": issue + datetime.timedelta(days=10 if impute_last_day else 11),
+        "streams": ("weather",),
+        "backend_identity": api_weather_backend(_RECAP_API_URL),
+        "scheduled": True,
+    }
+
+
 def _configured_recap_backend():
     from recap_weather_state import (
         DEFAULT_WEATHER_API_URL,
@@ -509,9 +573,11 @@ class ExternalRecapWeatherReady(luigi.ExternalTask):
     last_day = luigi.DateParameter()
     streams = luigi.TupleParameter(default=("weather",))
     backend_identity = luigi.OptionalParameter(default=None)
+    attempt_id = luigi.OptionalParameter(default=None)
+    scheduled = luigi.BoolParameter(default=False)
 
     def validate_request(self):
-        from recap_weather_state import uses_recap_weather
+        from recap_weather_state import api_weather_backend, uses_recap_weather
 
         if not uses_recap_weather(
             env.get("SAPPHIRE_DG_PROVIDER"), env.get("ieasyhydroforecast_organization")
@@ -525,7 +591,11 @@ class ExternalRecapWeatherReady(luigi.ExternalTask):
             or len(set(self.streams)) != len(self.streams)
         ):
             raise ValueError("Recap weather readiness requires distinct known input streams")
-        backend = _configured_recap_backend()
+        if self.scheduled and not _operational_recap_weather_enabled():
+            raise ValueError("Scheduled Recap weather is not enabled for this deployment")
+        backend = (
+            api_weather_backend(_RECAP_API_URL) if self.scheduled else _configured_recap_backend()
+        )
         if self.backend_identity is not None and self.backend_identity != backend:
             raise ValueError("Recap weather request does not match the configured backend")
         return backend
@@ -542,7 +612,15 @@ class ExternalRecapWeatherReady(luigi.ExternalTask):
                 self.issue_date, self.first_day, self.last_day, frozenset(self.streams)
             )
         ):
-            return generation
+            if self.attempt_id is None:
+                return generation
+            receipt = self.clone(RecapWeatherPublicationAttempt).read_receipt()
+            if (
+                receipt is not None
+                and receipt.get("status") == "READY"
+                and receipt.get("generation") == generation.generation
+            ):
+                return generation
         return None
 
     def complete(self):
@@ -559,6 +637,7 @@ class RecapWeatherPublicationAttempt(DockerTaskBase):
     streams = luigi.TupleParameter(default=("weather",))
     attempt_id = luigi.Parameter()
     backend_identity = luigi.OptionalParameter(default=None)
+    scheduled = luigi.BoolParameter(default=False)
 
     def output(self):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", self.attempt_id):
@@ -580,29 +659,48 @@ class RecapWeatherPublicationAttempt(DockerTaskBase):
             "first_day": self.first_day.isoformat(),
             "last_day": self.last_day.isoformat(),
             "streams": list(self.streams),
-            "backend_identity": self.backend_identity or _configured_recap_backend(),
+            "backend_identity": self.backend_identity
+            or self.clone(ExternalRecapWeatherReady, attempt_id=None).validate_request(),
         }
 
-    def run(self):
-        dependency = get_gateway_dependency(
-            recap_request={
-                "issue_date": self.issue_date,
-                "first_day": self.first_day,
-                "last_day": self.last_day,
-                "streams": self.streams,
-                "backend_identity": self.backend_identity or _configured_recap_backend(),
-            }
+    def read_receipt(self):
+        try:
+            with self.output().open("r") as stream:
+                receipt = json.load(stream)
+        except (OSError, ValueError):
+            return None
+        if isinstance(receipt, dict) and all(
+            receipt.get(key) == value for key, value in self._scope().items()
+        ):
+            return receipt
+        return None
+
+    def complete(self):
+        receipt = self.read_receipt()
+        return (
+            receipt is not None
+            and receipt.get("status") in ("READY", "DEFERRED")
+            and not receipt.get("snow_failed")
         )
+
+    def run(self):
+        dependency = self.clone(ExternalRecapWeatherReady, attempt_id=None)
+        backend = dependency.validate_request()
         receipt = self.output()
         volumes = setup_docker_volumes(env)
+        environment = [
+            f"ieasyhydroforecast_env_file_path={env_file_path}",
+            "SAPPHIRE_DG_PROVIDER=recap",
+        ]
+        docker_route = {}
+        if self.scheduled:
+            environment.extend(["SAPPHIRE_API_ENABLED=true", f"SAPPHIRE_API_URL={_RECAP_API_URL}"])
+            docker_route["network"] = _RECAP_API_NETWORK
         _, exit_status, _ = self.run_docker_container(
             image_name="sapphire-prepgateway",
             container_name="recap-weather-publication",
             volumes=volumes,
-            environment=[
-                f"ieasyhydroforecast_env_file_path={env_file_path}",
-                "SAPPHIRE_DG_PROVIDER=recap",
-            ],
+            environment=environment,
             attempt_number=1,
             command=[
                 "uv",
@@ -610,7 +708,16 @@ class RecapWeatherPublicationAttempt(DockerTaskBase):
                 "publish_recap_weather.py",
                 "--issue-date",
                 self.issue_date.isoformat(),
+                "--first-day",
+                self.first_day.isoformat(),
+                "--last-day",
+                self.last_day.isoformat(),
+                "--streams",
+                ",".join(self.streams),
+                "--backend-identity",
+                backend,
             ],
+            **docker_route,
         )
         generation = None
         if exit_status == 0:
@@ -620,15 +727,25 @@ class RecapWeatherPublicationAttempt(DockerTaskBase):
                     f"Recap publisher exited 0 without verified weather for {self.issue_date}"
                 )
             generation = ready.generation
-        elif exit_status != 75:
+            if self.scheduled:
+                print(
+                    f"Verified Recap weather for {self.issue_date} from cycle "
+                    f"{ready.cycle.isoformat()} through {ready.last_day.isoformat()}"
+                )
+        elif exit_status not in (75, 76):
             raise RuntimeError(
                 f"Recap publication failed for {self.issue_date} (exit {exit_status})"
             )
 
         status = "READY" if generation is not None else "DEFERRED"
+        result = {**self._scope(), "status": status, "generation": generation}
+        if exit_status == 76:
+            result["snow_failed"] = True
         with receipt.open("w") as stream:
-            json.dump({**self._scope(), "status": status, "generation": generation}, stream)
+            json.dump(result, stream)
         print(f"Recap publication attempt {self.attempt_id} for {self.issue_date}: {status}")
+        if exit_status == 76:
+            raise RuntimeError(f"Snow processing failed for deferred Recap issue {self.issue_date}")
 
 
 def run_staged_recap_weather(argv=None):
@@ -683,22 +800,14 @@ def run_staged_recap_weather(argv=None):
         outcome = luigi.build([attempt], local_scheduler=True, detailed_summary=True)
         if outcome.status != LuigiStatusCode.SUCCESS:
             return 1
-        try:
-            with receipt.open("r") as stream:
-                result = json.load(stream)
-            scope = attempt._scope()
-            if not isinstance(result, dict) or not all(
-                result.get(k) == v for k, v in scope.items()
-            ):
-                raise ValueError("wrong attempt scope")
+        result = attempt.read_receipt()
+        if result is not None and not result.get("snow_failed"):
             if result.get("status") == "DEFERRED" and result.get("generation", "missing") is None:
                 return 75
             if result.get("status") == "READY":
                 ready = dependency.ready_generation()
                 if ready is not None and ready.generation == result.get("generation"):
                     return 0
-        except (OSError, ValueError):
-            pass
         print(
             "Recap publication did not produce a verified attempt receipt for the requested issue"
         )
@@ -821,14 +930,41 @@ class RunPreprocessingGatewayWorkflow(luigi.Task):
     intermediate_data_path = get_bind_path(env.get("ieasyforecast_intermediate_data_path"))
     docker_logs_file_path = f"{get_bind_path(env.get('ieasyforecast_intermediate_data_path'))}/docker_logs/log_preprocessing_gateway_workflow_{datetime.date.today()}.txt"
 
+    @cached_property
+    def _recap_morning_attempt(self):
+        request = _operational_recap_weather_request()
+        if request is not None:
+            return RecapWeatherPublicationAttempt(attempt_id=f"morning-{uuid4().hex}", **request)
+        return None
+
     def requires(self):
-        # Only gateway preprocessing
+        if self._recap_morning_attempt is not None:
+            return self._recap_morning_attempt
         return PreprocessingGatewayQuantileMapping()
 
     def output(self):
         return luigi.LocalTarget("/app/log_preprocessing_gateway_complete.txt")
 
+    def complete(self):
+        attempt = self._recap_morning_attempt
+        if attempt is not None and not (
+            attempt.complete() and attempt.clone(ExternalRecapWeatherReady).complete()
+        ):
+            return False
+        return super().complete()
+
     def run(self):
+        if self._recap_morning_attempt is not None:
+            return self._complete_recap_workflow()
+        self._write_completion()
+
+    def _complete_recap_workflow(self):
+        # Check after the attempt. A deferred attempt is durable, but it
+        # cannot complete the gateway workflow or create its completion log.
+        yield self._recap_morning_attempt.clone(ExternalRecapWeatherReady)
+        self._write_completion()
+
+    def _write_completion(self):
         print("Gateway preprocessing workflow completed.")
 
         # Create output file to mark completion
@@ -974,9 +1110,8 @@ class RunMLModel(DockerTaskBase):
         return f"{get_bind_path(env.get('ieasyforecast_intermediate_data_path'))}/docker_logs/log_ml_{self.model_type}_{self.prediction_mode}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
 
     def requires(self):
-        # PreprocessingRunoff runs every time (fast enough after py312 migration)
-        # Gateway uses marker file check to prevent double runs
-        return [PreprocessingRunoff(), get_gateway_dependency()]
+        request = self.operational_recap_request if self.run_mode == "forecast" else None
+        return [PreprocessingRunoff(), get_gateway_dependency(recap_request=request)]
 
     def output(self):
         return luigi.LocalTarget(f"/app/log_ml_{self.model_type}_{self.prediction_mode}.txt")
@@ -995,6 +1130,18 @@ class RunMLModel(DockerTaskBase):
             f"SAPPHIRE_PREDICTION_MODE={self.prediction_mode}",
             f"RUN_MODE={self.run_mode}",
         ]
+        network = "host"
+        if self.run_mode == "forecast" and self.operational_recap_request is not None:
+            issue = self.operational_recap_request["issue_date"]
+            environment.extend(
+                [
+                    "SAPPHIRE_DG_PROVIDER=recap",
+                    "SAPPHIRE_API_ENABLED=true",
+                    f"SAPPHIRE_API_URL={_RECAP_API_URL}",
+                    f"SAPPHIRE_RECAP_WEATHER_ISSUE_DATE={issue.isoformat()}",
+                ]
+            )
+            network = _RECAP_API_NETWORK
 
         # Execute with retries using the base class method
         status, details = self.execute_with_retries(
@@ -1004,7 +1151,7 @@ class RunMLModel(DockerTaskBase):
                 volumes=volumes,
                 environment=environment,
                 attempt_number=attempt,
-                network="host",
+                network=network,
             )
         )
 
@@ -1019,7 +1166,7 @@ class RunAllMLModels(luigi.WrapperTask):
         # PreprocessingRunoff runs every time (fast enough after py312 migration)
         # Gateway uses marker file check to prevent double runs
         yield PreprocessingRunoff()
-        yield get_gateway_dependency()
+        yield get_gateway_dependency(recap_request=_operational_recap_weather_request())
 
         # Get the list of available ML models from .env file
         models = env.get("ieasyhydroforecast_available_ML_models").split(",")
@@ -2398,6 +2545,8 @@ class LTScheduleQuery(DockerTaskBase):
         base_cmd = "uv run python lt_schedule_query.py"
         if self.today:
             base_cmd += f" --today {self.today}"
+        elif self.operational_recap_request is not None:
+            base_cmd += f" --today {self.operational_recap_request['issue_date'].isoformat()}"
         command = ["sh", "-c", f"{base_cmd} > {self.SCHEDULE_RESULT_PATH}"]
 
         status, details = self.execute_with_retries(
@@ -2472,7 +2621,10 @@ class RunLongTermForecast(DockerTaskBase):
             # database. Triggering runoff/gateway preprocessing here would
             # pull today's data into an operator-invoked repair.
             return []
-        return [PreprocessingRunoff(), get_gateway_dependency()]
+        return [
+            PreprocessingRunoff(),
+            get_gateway_dependency(recap_request=self.operational_recap_request),
+        ]
 
     def output(self):
         if self.issue_date:
@@ -2497,7 +2649,17 @@ class RunLongTermForecast(DockerTaskBase):
             "RUN_MODE=forecast",
         ]
         environment.extend(get_docker_host_env_overrides())
-        environment.append("SAPPHIRE_API_URL=http://api-gateway:8000")
+        environment.append(f"SAPPHIRE_API_URL={_RECAP_API_URL}")
+        if not self.issue_date and self.operational_recap_request is not None:
+            request = self.operational_recap_request
+            environment.extend(
+                [
+                    "SAPPHIRE_DG_PROVIDER=recap",
+                    "SAPPHIRE_API_ENABLED=true",
+                    f"SAPPHIRE_RECAP_WEATHER_ISSUE_DATE={request['issue_date'].isoformat()}",
+                    f"SAPPHIRE_RECAP_WEATHER_LAST_DAY={request['last_day'].isoformat()}",
+                ]
+            )
 
         # Operational runs use the image CMD (command=None keeps
         # run_docker_container's behaviour byte-for-byte identical).

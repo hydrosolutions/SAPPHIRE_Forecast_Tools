@@ -10,7 +10,7 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 # Suppress graphviz debug warnings BEFORE importing any modules that use graphviz
 logging.getLogger("graphviz").setLevel(logging.WARNING)
@@ -59,6 +59,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from recap_weather_state import WeatherReadRequest, requested_weather_issue
 
 
 def _read_station_codes():
@@ -496,6 +497,8 @@ def run_forecast(
     *,
     validation_manifest: Path | None = None,
 ) -> bool:
+    recap_issue_arg = os.getenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE")
+    recap_last_day = os.getenv("SAPPHIRE_RECAP_WEATHER_LAST_DAY")
     # Setup Environment
     sl.load_environment()
     # Now we setup the configurations
@@ -574,7 +577,22 @@ def run_forecast(
     else:
         logger.info("Using DataInterface (CSV backend)")
         data_interface = DataInterface()
-    base_data_dict = data_interface.get_base_data(forcing_HRU=forecast_config.get_forcing_HRU())
+    load_options = {}
+    if recap_issue_arg is not None and recovery_flag is None and validation_manifest is None:
+        recap_issue = requested_weather_issue(recap_issue_arg, forecast_date.date())
+        if not SAPPHIRE_API_AVAILABLE:
+            raise ValueError("Operational Recap forecasts require the meteo API client")
+        if recap_last_day is None:
+            raise ValueError("Operational Recap forecasts require a weather coverage end date")
+        load_options["recap_weather"] = WeatherReadRequest(
+            recap_issue,
+            recap_issue - timedelta(days=1),
+            date.fromisoformat(recap_last_day),
+            tuple(station_codes),
+        )
+    base_data_dict = data_interface.get_base_data(
+        forcing_HRU=forecast_config.get_forcing_HRU(), **load_options
+    )
 
     temporal_data = base_data_dict["temporal_data"]
     static_data = base_data_dict["static_data"]
@@ -721,7 +739,8 @@ Examples:
         )
 
     if args.today is None:
-        today = datetime.now().date()
+        recap_issue_arg = os.getenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE")
+        today = date.fromisoformat(recap_issue_arg) if recap_issue_arg else datetime.now().date()
     else:
         today = datetime.strptime(args.today, "%Y-%m-%d").date()
 

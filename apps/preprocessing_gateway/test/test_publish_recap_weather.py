@@ -8,6 +8,8 @@ from recap_gateway import RecapWeatherSelection, RecapWeatherUnavailable
 from recap_weather_state import RecapWeatherState
 
 ISSUE = date(2026, 12, 20)
+FIRST_DAY = ISSUE - timedelta(days=1)
+DAY_10 = ISSUE + timedelta(days=10)
 DAY_11 = ISSUE + timedelta(days=11)
 DAY_12 = ISSUE + timedelta(days=12)
 CYCLE = datetime(2026, 12, 20, tzinfo=UTC)
@@ -84,6 +86,7 @@ def scenario(tmp_path, monkeypatch):
         "SAPPHIRE_DG_PROVIDER": "recap",
         "SAPPHIRE_RECAP_WEATHER_INVENTORY": "weather.json",
         "SAPPHIRE_API_ENABLED": "true",
+        "SAPPHIRE_API_URL": publication.DEFAULT_WEATHER_API_URL,
         "SAPPHIRE_SYNC_MODE": "operational",
         "SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY": "true",
         "ieasyhydroforecast_run_CM_models": "false",
@@ -129,6 +132,23 @@ def _run():
     return publication.main(["--issue-date", ISSUE.isoformat()])
 
 
+def _run_request(*, first_day=FIRST_DAY, last_day=DAY_10, streams="weather", backend=None):
+    return publication.main(
+        [
+            "--issue-date",
+            ISSUE.isoformat(),
+            "--first-day",
+            first_day.isoformat(),
+            "--last-day",
+            last_day.isoformat(),
+            "--streams",
+            streams,
+            "--backend-identity",
+            backend or publication.api_weather_backend(publication.DEFAULT_WEATHER_API_URL),
+        ]
+    )
+
+
 def _seed(client, variable, day, value, norm):
     client.values[(variable, "001", day.isoformat())] = {
         "code": "001",
@@ -171,6 +191,81 @@ def test_publish_verifies_era5_final_union_and_preserves_valid_day_eleven(scenar
     assert snow_calls == [ISSUE, ISSUE]
 
 
+@pytest.mark.parametrize("last_day", [DAY_11, DAY_12])
+def test_explicit_longer_request_requires_its_own_coverage(scenario, monkeypatch, last_day):
+    intermediate, _, client, calls, _ = scenario
+    assert _run() == 0
+    state = RecapWeatherState(intermediate)
+    day_ten_generation = state.ready()
+    assert day_ten_generation.last_day == DAY_10
+    write_count = len(client.writes)
+
+    def delayed(*args, **kwargs):
+        assert kwargs["required_last_day"] == last_day
+        raise RecapWeatherUnavailable("synthetic timing")
+
+    monkeypatch.setattr(publication.RecapGateway, "select_weather", delayed)
+    assert _run_request(last_day=last_day) == publication.PENDING_EXIT
+    assert state.ready() == day_ten_generation
+    assert len(client.writes) == write_count
+
+    def available(*args, **kwargs):
+        assert kwargs["required_last_day"] == last_day
+        calls.append(kwargs)
+        control = {
+            "hru1": _weather("001", last_day),
+            "hru2": pd.concat([_weather("001", last_day), _weather("002", last_day)]),
+        }
+        return RecapWeatherSelection(CYCLE, control, {}, last_day)
+
+    monkeypatch.setattr(publication.RecapGateway, "select_weather", available)
+    assert _run_request(last_day=last_day) == 0
+    assert state.ready().last_day == last_day
+    assert state.ready().generation != day_ten_generation.generation
+    assert client.values["T", "001", last_day.isoformat()]["value"] == 2.346
+    assert _run_request(last_day=last_day) == 0
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "request_args",
+    [
+        {"first_day": FIRST_DAY - timedelta(days=1)},
+        {"first_day": ISSUE + timedelta(days=1)},
+        {"last_day": FIRST_DAY},
+        {"last_day": ISSUE + timedelta(days=16)},
+        {"streams": "weather,ensemble"},
+        {"backend": "api-" + "0" * 24},
+    ],
+)
+def test_unsupported_request_leaves_both_streams_untouched(scenario, request_args):
+    intermediate, _, client, calls, snow_calls = scenario
+    assert _run_request(**request_args) == 1
+    assert calls == []
+    assert client.writes == []
+    assert snow_calls == []
+    assert RecapWeatherState(intermediate).ready() is None
+
+
+def test_explicit_subset_keeps_complete_operational_window(scenario):
+    intermediate, _, _, calls, _ = scenario
+    assert _run_request(first_day=ISSUE, last_day=ISSUE) == 0
+    assert calls[0][1]["required_last_day"] == DAY_10
+    ready = RecapWeatherState(intermediate).ready()
+    assert ready.first_day == FIRST_DAY
+    assert ready.last_day == DAY_10
+
+
+def test_explicit_request_cannot_exceed_configured_lookahead(scenario, monkeypatch):
+    intermediate, _, client, calls, snow_calls = scenario
+    monkeypatch.setenv("ieasyhydroforecast_ECMWF_IFS_lead_time", "11")
+    assert _run_request(last_day=DAY_12) == 1
+    assert calls == []
+    assert client.writes == []
+    assert snow_calls == []
+    assert RecapWeatherState(intermediate).ready() is None
+
+
 def test_beyond_lookahead_finite_value_refuses_readiness(scenario):
     intermediate, _, client, _, snow_calls = scenario
     beyond = ISSUE + timedelta(days=16)
@@ -196,9 +291,11 @@ def test_extension_clobber_cannot_publish_readiness_and_can_retry(scenario):
     assert RecapWeatherState(intermediate).ready().generation != pending["generation"]
 
 
-@pytest.mark.parametrize("snow_exit, expected", [(0, 75), (1, 1)])
+@pytest.mark.parametrize(
+    "snow_result, expected", [(0, 75), (1, 76), (SystemExit(1), 76), (RuntimeError(), 76)]
+)
 def test_weather_wait_always_runs_snow_without_beginning(
-    scenario, monkeypatch, snow_exit, expected
+    scenario, monkeypatch, snow_result, expected
 ):
     intermediate, _, client, _, snow_calls = scenario
 
@@ -211,7 +308,9 @@ def test_weather_wait_always_runs_snow_without_beginning(
 
     def snow(*, forecast_date):
         snow_calls.append(forecast_date)
-        raise SystemExit(snow_exit)
+        if isinstance(snow_result, BaseException):
+            raise snow_result
+        return snow_result
 
     monkeypatch.setattr(publication, "RecapGateway", Gateway)
     monkeypatch.setattr(publication.snow, "main", snow)
@@ -219,6 +318,13 @@ def test_weather_wait_always_runs_snow_without_beginning(
     assert snow_calls == [ISSUE]
     assert client.writes == []
     assert not (intermediate / "recap_weather" / "active.json").exists()
+
+
+def test_snow_failure_is_hard_when_weather_is_ready(scenario, monkeypatch):
+    intermediate, _, _, _, _ = scenario
+    monkeypatch.setattr(publication.snow, "main", lambda *, forecast_date: 1)
+    assert _run() == 1
+    assert RecapWeatherState(intermediate).ready().last_day == DAY_10
 
 
 def test_invalid_inventory_keeps_weather_untouched_but_runs_snow(scenario):
@@ -323,7 +429,7 @@ def test_ensemble_gate_requires_full_weather_and_validates_all_members(scenario,
             return RecapWeatherSelection(CYCLE, control, {"ens": members}, DAY_12)
 
     monkeypatch.setattr(publication, "RecapGateway", Gateway)
-    assert _run() == 0
+    assert _run_request(first_day=ISSUE, last_day=ISSUE) == 0
     assert calls[0]["required_last_day"] == DAY_11
     ready = RecapWeatherState(intermediate).ready()
     assert ready.streams == frozenset({"weather", "ensemble"})
@@ -334,6 +440,8 @@ def test_ensemble_gate_requires_full_weather_and_validates_all_members(scenario,
     assert result.groupby("ensemble_member")["date"].size().to_dict() == dict.fromkeys(
         range(1, 51), 11
     )
+    assert _run_request(last_day=DAY_11, streams="weather,ensemble") == 0
+    assert len(calls) == 1
 
     inventory["ensemble"]["ens"].append("other-shape")
     (config / "weather.json").write_text(json.dumps(inventory))

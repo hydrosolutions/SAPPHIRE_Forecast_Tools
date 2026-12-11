@@ -166,7 +166,7 @@ def mounted(tmp_path, monkeypatch):
     return tmp_path
 
 
-@pytest.mark.parametrize(("child_status", "expected"), [(0, 0), (75, 75)])
+@pytest.mark.parametrize(("child_status", "expected"), [(0, 0), (75, 75), (76, 1)])
 @pytest.mark.parametrize("storage", ["api", "csv"])
 def test_local_luigi_staging_exits_from_verified_receipt(
     mounted, monkeypatch, child_status, expected, storage
@@ -201,6 +201,7 @@ def test_local_luigi_staging_exits_from_verified_receipt(
     data = json.loads(receipt.read_text())
     assert data["status"] == ("READY" if expected == 0 else "DEFERRED")
     assert data["backend_identity"] == backend
+    assert data.get("snow_failed", False) is (child_status == 76)
 
 
 @pytest.mark.parametrize(

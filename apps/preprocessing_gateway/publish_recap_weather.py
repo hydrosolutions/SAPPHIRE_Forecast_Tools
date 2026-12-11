@@ -10,6 +10,7 @@ import math
 import os
 import re
 import tempfile
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -31,9 +32,22 @@ from recap_weather_state import (
 
 logger = logging.getLogger(__name__)
 PENDING_EXIT = 75
+PENDING_SNOW_FAILED_EXIT = 76
 _VARIABLES = ("P", "T")
 _SAFE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _PAGE_SIZE = 1000
+
+
+@dataclass(frozen=True)
+class _PublicationRequest:
+    first_day: date
+    last_day: date
+    streams: frozenset[str]
+    backend_identity: str | None
+
+
+class _UnsupportedPublicationRequest(ValueError):
+    pass
 
 
 def _required_setting(name: str) -> str:
@@ -338,6 +352,10 @@ def _publication_scope(control, ensemble, aliases, lead_days):
 
 
 def _publish_weather(state, writer, intermediate, issue_date):
+    _publish_requested_weather(state, writer, intermediate, issue_date, None)
+
+
+def _publish_requested_weather(state, writer, intermediate, issue_date, request):
     control_hrus = tuple(
         _safe_name(hru.strip())
         for hru in _required_setting("ieasyhydroforecast_HRU_CONTROL_MEMBER").split(",")
@@ -366,12 +384,22 @@ def _publish_weather(state, writer, intermediate, issue_date):
     )
     minimum_last_day = issue_date + timedelta(days=10 if final_day_fallback else 11)
     first_day = issue_date - timedelta(days=1)
-    control_codes, ensemble_names = _inventories(control_hrus, ensemble_hrus)
-    aliases = _ensemble_aliases(ensemble_hrus)
     lead_days = int(os.getenv("ieasyhydroforecast_ECMWF_IFS_lead_time", "15"))
     if lead_days < 11:
         raise ValueError("Configured Recap lookahead must allow the full 11-day forecast")
     lookahead = issue_date + timedelta(days=lead_days)
+    if request is not None:
+        if not first_day <= request.first_day <= issue_date <= request.last_day <= lookahead:
+            raise _UnsupportedPublicationRequest(
+                "Requested Recap weather window does not match the supported operational window"
+            )
+        if not request.streams <= streams:
+            raise _UnsupportedPublicationRequest(
+                "Requested Recap weather streams are unavailable in the configuration"
+            )
+        minimum_last_day = max(minimum_last_day, request.last_day)
+    control_codes, ensemble_names = _inventories(control_hrus, ensemble_hrus)
+    aliases = _ensemble_aliases(ensemble_hrus)
     api_enabled = os.getenv("SAPPHIRE_API_ENABLED", "true").lower() == "true"
     api_url = os.getenv("SAPPHIRE_API_URL", DEFAULT_WEATHER_API_URL)
     backend = (
@@ -381,6 +409,14 @@ def _publish_weather(state, writer, intermediate, issue_date):
             intermediate, intermediate / _required_setting("ieasyhydroforecast_OUTPUT_PATH_CM")
         )
     )
+    if (
+        request is not None
+        and request.backend_identity is not None
+        and request.backend_identity != backend
+    ):
+        raise _UnsupportedPublicationRequest(
+            "Requested Recap weather backend does not match the configured backend"
+        )
     scope = _publication_scope(control_codes, ensemble_names, aliases, lead_days)
     prefix = f"{backend}.{scope}-"
     current = state.ready()
@@ -442,10 +478,20 @@ def _publish_weather(state, writer, intermediate, issue_date):
 
 
 def _run_with_snow(state, intermediate, issue_date):
+    return _run_requested_weather_with_snow(state, intermediate, issue_date, None)
+
+
+def _run_requested_weather_with_snow(state, intermediate, issue_date, request):
     status = 0
     with state.writer() as writer:
         try:
-            _publish_weather(state, writer, intermediate, issue_date)
+            if request is None:
+                _publish_weather(state, writer, intermediate, issue_date)
+            else:
+                _publish_requested_weather(state, writer, intermediate, issue_date, request)
+        except _UnsupportedPublicationRequest as exc:
+            logger.error("%s", exc)
+            return 1
         except RecapWeatherUnavailable:
             logger.info("Recap weather pending for issue %s", issue_date)
             status = PENDING_EXIT
@@ -454,22 +500,43 @@ def _run_with_snow(state, intermediate, issue_date):
                 "Recap weather publication failed for issue %s (%s)", issue_date, type(exc).__name__
             )
             status = 1
+        snow_error = ""
         try:
-            snow.main(forecast_date=issue_date)
+            snow_status = snow.main(forecast_date=issue_date)
         except SystemExit as exc:
-            if exc.code not in (None, 0):
-                logger.error("Snow processing failed for issue %s", issue_date)
-                status = 1
+            snow_status = exc.code
         except Exception as exc:
-            logger.error("Snow processing failed for issue %s (%s)", issue_date, type(exc).__name__)
-            status = 1
+            snow_error = f" ({type(exc).__name__})"
+            snow_status = 1
+        if snow_status not in (None, 0):
+            logger.error("Snow processing failed for issue %s%s", issue_date, snow_error)
+            status = PENDING_SNOW_FAILED_EXIT if status == PENDING_EXIT else 1
     return status
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--issue-date", type=date.fromisoformat, required=True)
+    parser.add_argument("--first-day", type=date.fromisoformat)
+    parser.add_argument("--last-day", type=date.fromisoformat)
+    parser.add_argument("--streams")
+    parser.add_argument("--backend-identity")
     args = parser.parse_args(argv)
+    request = None
+    if any(
+        value is not None
+        for value in (args.first_day, args.last_day, args.streams, args.backend_identity)
+    ):
+        if args.first_day is None or args.last_day is None or args.streams is None:
+            parser.error("explicit publication requires --first-day, --last-day and --streams")
+        requested_streams = args.streams.split(",")
+        streams = frozenset(requested_streams)
+        if len(streams) != len(requested_streams) or not {"weather"} <= streams <= {
+            "weather",
+            "ensemble",
+        }:
+            parser.error("explicit publication requires weather and optional ensemble forcing")
+        request = _PublicationRequest(args.first_day, args.last_day, streams, args.backend_identity)
     try:
         sl.load_environment()
         if (
@@ -481,7 +548,10 @@ def main(argv=None):
             logger.error("Explicit publication requires the Recap provider in operational mode")
             return 1
         intermediate = Path(_required_setting("ieasyforecast_intermediate_data_path"))
-        return _run_with_snow(RecapWeatherState(intermediate), intermediate, args.issue_date)
+        state = RecapWeatherState(intermediate)
+        if request is None:
+            return _run_with_snow(state, intermediate, args.issue_date)
+        return _run_requested_weather_with_snow(state, intermediate, args.issue_date, request)
     except Exception as exc:
         logger.error("Could not run explicit Recap publication (%s)", type(exc).__name__)
         return 1
