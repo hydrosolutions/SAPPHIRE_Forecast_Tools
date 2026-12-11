@@ -94,6 +94,40 @@ _BASE_ENV = {
 }
 
 
+def test_maintenance_recalculation_applies_only_admitted_issue(tmp_path, monkeypatch):
+    for key, value in {
+        **_BASE_ENV,
+        "ieasyforecast_intermediate_data_path": str(tmp_path),
+        "SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES": "2024-06-05",
+    }.items():
+        monkeypatch.setenv(key, value)
+    path = tmp_path / "output" / "TFT" / "pentad_TFT_forecast.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("date,code,forecast_date,flag,Q50\n2024-06-06,12345,2024-06-05,0,99.5\n")
+    writer = MagicMock(return_value=True)
+    hindcast = MagicMock(return_value=_make_hindcast_df())
+    monkeypatch.setattr(recalculate_nan_forecasts, "SAPPHIRE_API_AVAILABLE", True)
+    monkeypatch.setattr(recalculate_nan_forecasts, "get_permitted_station_codes", lambda: {"12345"})
+    monkeypatch.setattr(recalculate_nan_forecasts, "call_hindcast_script", hindcast)
+    monkeypatch.setattr(recalculate_nan_forecasts, "_write_ml_forecast_to_api", writer)
+    monkeypatch.setattr(
+        recalculate_nan_forecasts,
+        "_read_ml_forecasts_from_api",
+        lambda **_: _make_forecast_df_with_nans(),
+    )
+
+    recalculate_nan_forecasts.recalculate_nan_forecasts()
+
+    assert hindcast.call_args.kwargs["min_missing_date"] == "2024-06-09"
+    writer.assert_called_once()
+    generated = writer.call_args.args[0]
+    assert generated["forecast_date"].dt.strftime("%Y-%m-%d").tolist() == ["2024-06-10"]
+    archive = pd.read_csv(path).set_index("forecast_date")
+    assert archive.loc["2024-06-05", "Q50"] == 99.5
+    assert archive.loc["2024-06-05", "flag"] == 0
+    assert archive.loc["2024-06-10", "flag"] == 4
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------

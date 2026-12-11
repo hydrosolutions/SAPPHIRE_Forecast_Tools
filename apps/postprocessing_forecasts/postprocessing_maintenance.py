@@ -2157,9 +2157,12 @@ def _fill_gaps_for_horizon(config, max_lookback_months, errors, codes: list[str]
     7. Create NE + EM rows with quantiles.
     8. Merge and save.
     """
+    from forecast_write_lease import maintenance_excluded_issue_dates
+
     global timing_stats
 
     label = config.name.upper()
+    excluded_issue_dates = maintenance_excluded_issue_dates()
 
     # Step 1: read what we already have (cheap)
     with timer(timing_stats, f"reading {label} combined forecasts"):
@@ -2207,6 +2210,12 @@ def _fill_gaps_for_horizon(config, max_lookback_months, errors, codes: list[str]
                 .drop_duplicates()
                 .reset_index(drop=True)
             )
+
+    if excluded_issue_dates:
+        em_gaps, ne_gaps, stale, stale_em = (
+            frame.loc[~pd.to_datetime(frame["date"]).dt.date.isin(excluded_issue_dates)]
+            for frame in (em_gaps, ne_gaps, stale, stale_em)
+        )
 
     # Step 5: early exit if nothing to do
     em_gap_dates = set(pd.to_datetime(em_gaps["date"]).unique()) if not em_gaps.empty else set()
@@ -2411,7 +2420,10 @@ def _fill_gaps_for_horizon(config, max_lookback_months, errors, codes: list[str]
     )
 
     with timer(timing_stats, f"saving {label} gap-fill results"):
-        ret = file_writer.save_forecast_data(config, merged)
+        if excluded_issue_dates:
+            ret = file_writer.save_maintenance_forecast_data(config, merged, excluded_issue_dates)
+        else:
+            ret = file_writer.save_forecast_data(config, merged)
         if ret is None:
             logger.info(f"{label} gap-fill forecast results saved successfully.")
         else:

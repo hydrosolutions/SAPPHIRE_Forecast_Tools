@@ -1,5 +1,6 @@
 """Recap forcing contracts and cutover behaviour."""
 
+from dataclasses import FrozenInstanceError
 from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +9,7 @@ import pandas as pd
 import pytest
 import Quantile_Mapping_OP as quantile_mapping
 import recap_gateway
+import requests
 import snow_data_operational
 from recap_client import ApiDataUnavailableError, ApiRequestError
 from recap_gateway import (
@@ -313,6 +315,272 @@ def test_ensemble_keeps_every_member_on_the_same_weather_window(recap):
         (member, variable) for member in range(1, 51) for variable in ("tp", "2t")
     ]
     assert all(call.kwargs["run_date"] == ISSUE for call in calls)
+
+
+def _missing_weather_export():
+    return ApiDataUnavailableError(
+        "synthetic-secret", url="private", params={}, status_code=400, body={}
+    )
+
+
+def _candidate_export(issue, run_date, run_hour, variable, *, lead=11, codes=("00014",)):
+    first = issue - timedelta(days=1)
+    value = 0.001 if variable == "tp" else 278.15
+    raw = _raw(first, lead + 2, 6, **dict.fromkeys(codes, value))
+    cycle = pd.Timestamp(run_date, tz="UTC") + pd.Timedelta(hours=run_hour)
+    tail = raw.index >= cycle
+    raw["source"] = "era5_land"
+    raw["source_run"] = raw.index.normalize().map(lambda row: row.isoformat())
+    raw.loc[tail, "source"] = "ifs"
+    raw.loc[tail, "source_run"] = cycle.isoformat()
+    return raw
+
+
+def _control_request(kwargs):
+    return kwargs["forecast_run_date"], kwargs["forecast_run_hour"], kwargs["ifs_variable_name"]
+
+
+def _select(recap, *, issue=ISSUE, lead=11, control_hrus=("control",), ensemble_hrus=(), **kwargs):
+    return recap.select_weather(
+        control_hrus,
+        ensemble_hrus,
+        issue - timedelta(days=30),
+        issue,
+        required_last_day=issue + timedelta(days=lead),
+        **kwargs,
+    )
+
+
+def test_select_current_cycle_stages_every_control_hru_without_ensemble(recap):
+    def export(**kwargs):
+        return _candidate_export(ISSUE, *_control_request(kwargs), codes=("00014", "00023"))
+
+    recap.client.ecmwf.operational.side_effect = export
+
+    selected = _select(
+        recap,
+        control_hrus=("control", "neighbor"),
+        expected_control_codes={"control": {"00014"}},
+    )
+
+    assert selected.cycle == datetime(2026, 11, 25, tzinfo=UTC)
+    assert selected.last_day == ISSUE + timedelta(days=11)
+    assert list(selected.control) == ["control", "neighbor"]
+    assert selected.control["control"].columns.tolist() == ["date", "code", "P", "T"]
+    assert set(selected.control["control"].code) == {"00014", "00023"}
+    assert selected.control["control"].P.unique().tolist() == [4.0]
+    assert selected.control["control"]["T"].unique().tolist() == [5.0]
+    assert selected.ensemble == {}
+    recap.client.ecmwf.ifs_forecast.assert_not_called()
+    assert [
+        _control_request(call.kwargs) for call in recap.client.ecmwf.operational.call_args_list
+    ] == [(ISSUE, 0, "tp"), (ISSUE, 0, "2t"), (ISSUE, 0, "tp"), (ISSUE, 0, "2t")]
+    with pytest.raises(FrozenInstanceError):
+        selected.last_day = ISSUE
+    with pytest.raises(TypeError):
+        selected.control["new"] = pd.DataFrame()
+
+
+@pytest.mark.parametrize("fallback_hour", [12, 0])
+def test_select_bounds_cycle_order_across_year_rollover(recap, fallback_hour):
+    issue = date(2027, 1, 1)
+    previous = date(2026, 12, 31)
+
+    def export(**kwargs):
+        run_date, hour, variable = _control_request(kwargs)
+        if run_date == issue:
+            raise _missing_weather_export()
+        return _candidate_export(
+            issue, run_date, hour, variable, lead=11 if hour == fallback_hour else 9
+        )
+
+    recap.client.ecmwf.operational.side_effect = export
+
+    selected = _select(recap, issue=issue)
+
+    assert selected.cycle == datetime(2026, 12, 31, fallback_hour, tzinfo=UTC)
+    expected = [(issue, 0, "tp"), (previous, 12, "tp"), (previous, 12, "2t")]
+    if fallback_hour == 0:
+        expected.extend([(previous, 0, "tp"), (previous, 0, "2t")])
+    assert [
+        _control_request(call.kwargs) for call in recap.client.ecmwf.operational.call_args_list
+    ] == expected
+
+
+def test_select_restarts_all_streams_if_an_ensemble_member_is_missing(recap):
+    def control(**kwargs):
+        return _candidate_export(ISSUE, *_control_request(kwargs), lead=12)
+
+    def ensemble(**kwargs):
+        if kwargs["run_date"] == ISSUE and kwargs["member"] == 50:
+            raise _missing_weather_export()
+        return _candidate_export(
+            ISSUE, kwargs["run_date"], kwargs["run_hour"], kwargs["variable"], codes=("Basin",)
+        )
+
+    recap.client.ecmwf.operational.side_effect = control
+    recap.client.ecmwf.ifs_forecast.side_effect = ensemble
+
+    selected = _select(
+        recap, ensemble_hrus=("ensemble",), expected_ensemble_names={"ensemble": {"Basin"}}
+    )
+
+    previous = ISSUE - timedelta(days=1)
+    assert selected.cycle == datetime.combine(
+        previous, datetime.min.time(), tzinfo=UTC
+    ) + timedelta(hours=12)
+    assert selected.last_day == ISSUE + timedelta(days=12)
+    assert [
+        _control_request(call.kwargs) for call in recap.client.ecmwf.operational.call_args_list
+    ] == [(ISSUE, 0, "tp"), (ISSUE, 0, "2t"), (previous, 12, "tp"), (previous, 12, "2t")]
+    calls = recap.client.ecmwf.ifs_forecast.call_args_list
+    assert len(calls) == 199
+    assert all(c.kwargs["run_date"] == previous and c.kwargs["run_hour"] == 12 for c in calls[99:])
+    assert [(c.kwargs["member"], c.kwargs["variable"]) for c in calls[99:]] == [
+        (member, variable) for member in range(1, 51) for variable in ("tp", "2t")
+    ]
+    staged = selected.ensemble["ensemble"]
+    assert staged.date.max().date() == ISSUE + timedelta(days=11)
+    assert staged.groupby("ensemble_member").size().to_dict() == dict.fromkeys(range(1, 51), 13)
+    assert staged.code.unique().tolist() == ["ensemble"]
+    assert staged.name.unique().tolist() == ["Basin"]
+
+
+def test_select_december_short_and_mixed_cycles_exhaust_as_unavailable(recap):
+    issue = date(2026, 12, 10)
+
+    def export(**kwargs):
+        run_date, hour, variable = _control_request(kwargs)
+        if run_date == issue:
+            raise _missing_weather_export()
+        raw = _candidate_export(issue, run_date, hour, variable, lead=10)
+        if hour == 12:
+            extra = raw.loc[[pd.Timestamp("2026-12-15T00:00:00Z")]].copy()
+            extra.index += pd.Timedelta(hours=3)
+            return pd.concat([raw, extra])
+        # The previous 00Z has nine complete future days and a partial tenth.
+        return raw.iloc[:-3]
+
+    recap.client.ecmwf.operational.side_effect = export
+
+    with pytest.raises(RecapWeatherUnavailable) as exc:
+        _select(recap, issue=issue, lead=10)
+
+    assert "2026-12-09T12:00:00+00:00" in str(exc.value)
+    assert "2026-12-09T00:00:00+00:00" in str(exc.value)
+    assert "2026-12-09 through 2026-12-20" in str(exc.value)
+    assert "synthetic-secret" not in str(exc.value)
+    assert recap.client.ecmwf.operational.call_count == 5
+
+
+@pytest.mark.parametrize(
+    "missing_data",
+    ["empty", "no-complete-day", "missing-geometry", "geometry-missing-one-variable", "nonfinite"],
+)
+def test_select_well_formed_insufficient_coverage_can_advance(recap, missing_data):
+    def export(**kwargs):
+        run_date, hour, variable = _control_request(kwargs)
+        raw = _candidate_export(ISSUE, run_date, hour, variable)
+        if run_date != ISSUE:
+            return raw.assign(**{"00023": raw["00014"]})
+        if missing_data == "empty":
+            return raw.assign(**{"00023": raw["00014"]}).iloc[:0]
+        if missing_data == "no-complete-day":
+            return raw.assign(**{"00023": raw["00014"]}).iloc[:1]
+        if missing_data == "geometry-missing-one-variable" and variable == "2t":
+            return raw.assign(**{"00023": raw["00014"]})
+        if missing_data == "nonfinite":
+            raw["00023"] = float("inf")
+        return raw
+
+    recap.client.ecmwf.operational.side_effect = export
+
+    selected = _select(recap, expected_control_codes={"control": {"00023"}})
+
+    assert selected.cycle.hour == 12
+    assert recap.client.ecmwf.operational.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["authentication", "transport", "schema", "timestamps", "provenance", "missing-provenance"],
+)
+def test_select_fatal_errors_never_switch_cycles(recap, monkeypatch, failure):
+    def export(**kwargs):
+        if failure == "authentication":
+            raise ApiRequestError(
+                "synthetic-secret", url="private", params={}, status_code=403, body={}
+            )
+        if failure == "transport":
+            raise requests.exceptions.Timeout("synthetic-secret")
+        raw = _candidate_export(ISSUE, *_control_request(kwargs))
+        if failure == "schema":
+            raw["00014"] = "synthetic-secret"
+        if failure == "timestamps":
+            raw = pd.concat([raw, raw.iloc[[0]]])
+        if failure == "provenance":
+            raw.loc[raw.source.eq("ifs"), "source_run"] = "2026-11-24T00:00:00Z"
+        if failure == "missing-provenance":
+            raw = raw.drop(columns="source_run")
+        return raw
+
+    monkeypatch.setattr(recap_gateway, "sleep", lambda seconds: None)
+    recap.client.ecmwf.operational.side_effect = export
+
+    with pytest.raises(RecapForcingError) as exc:
+        _select(recap)
+
+    assert not isinstance(exc.value, RecapWeatherUnavailable)
+    assert "synthetic-secret" not in str(exc.value)
+    assert recap.client.ecmwf.operational.call_count == (2 if failure == "transport" else 1)
+    assert all(
+        _control_request(c.kwargs) == (ISSUE, 0, "tp")
+        for c in recap.client.ecmwf.operational.call_args_list
+    )
+
+
+def test_select_retains_real_final_day_values_for_each_geometry(recap):
+    final_day = pd.Timestamp(ISSUE + timedelta(days=11), tz="UTC")
+
+    def export(**kwargs):
+        run_date, hour, variable = _control_request(kwargs)
+        raw = _candidate_export(ISSUE, run_date, hour, variable, lead=12, codes=("00014", "00023"))
+        raw.loc[raw.index > final_day + pd.Timedelta(hours=18), "00023"] = float("nan")
+        if variable == "tp":
+            raw.loc[final_day, "00023"] = float("nan")
+        return raw
+
+    recap.client.ecmwf.operational.side_effect = export
+
+    selected = _select(recap, lead=10)
+
+    assert selected.last_day == ISSUE + timedelta(days=10)
+    frame = selected.control["control"].set_index(["date", "code"])
+    final = frame.loc[final_day.tz_localize(None)]
+    assert final.loc["00014"].to_dict() == {"P": 4.0, "T": 5.0}
+    assert pd.isna(final.loc["00023", "P"])
+    assert final.loc["00023", "T"] == 5.0
+    assert frame.loc[(final_day.tz_localize(None) + pd.Timedelta(days=1), "00014"), "P"] == 4.0
+    with pytest.raises(RecapWeatherUnavailable):
+        _select(recap, lead=11)
+
+
+def test_select_rejects_partial_unpaired_data_after_missing_final_day(recap):
+    def export(**kwargs):
+        run_date, hour, variable = _control_request(kwargs)
+        raw = _candidate_export(ISSUE, run_date, hour, variable, lead=10)
+        if variable == "tp":
+            partial = raw.iloc[[-1]].copy()
+            partial.index = pd.DatetimeIndex(
+                [pd.Timestamp(ISSUE, tz="UTC") + pd.Timedelta(days=12)]
+            )
+            return pd.concat([raw, partial])
+        return raw
+
+    recap.client.ecmwf.operational.side_effect = export
+
+    with pytest.raises(RecapWeatherUnavailable, match="interior weather gap on 2026-12-06"):
+        _select(recap, lead=10)
 
 
 def test_reanalysis_uses_recaps_historical_products(recap):

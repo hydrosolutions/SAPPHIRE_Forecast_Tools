@@ -482,6 +482,40 @@ def test_latest_healthy_never_resumes_old_failed_audit(setup, monkeypatch):
     setup[3].compute.assert_not_called()
 
 
+@pytest.mark.parametrize("exclude_decade", [False, True])
+def test_latest_exclusion_keeps_the_other_selected_boundary(setup, monkeypatch, exclude_decade):
+    from datetime import date
+
+    backend, audit_dir = setup[3:]
+    backend.module.get_permitted_station_codes.return_value = {"101"}
+    monkeypatch.setattr(
+        recovery,
+        "configured_latest_units",
+        lambda d: [("2020-01-15", "101"), ("2020-01-10", "101")],
+    )
+    excluded = [date(2020, 1, 15)]
+    if exclude_decade:
+        excluded.append(date(2020, 1, 10))
+
+    result = recovery.run_maintenance_recovery(
+        date(2020, 1, 17),
+        backend=backend,
+        audit_dir=audit_dir,
+        models=["TFT"],
+        excluded_issue_dates=excluded,
+    )
+
+    if exclude_decade:
+        assert result["status"] == "empty"
+        backend.preview.assert_not_called()
+        backend.write.assert_not_called()
+        assert not list(audit_dir.iterdir())
+    else:
+        assert [entry["issue_date"] for entry in result["results"]] == ["2020-01-10"]
+        assert all(call.args[0] == ["2020-01-10"] for call in backend.preview.call_args_list)
+        backend.write.assert_called_once()
+
+
 def test_absent_candidate_protects_new_healthy_rows_before_write(setup):
     candidate = setup[2]["candidates"][0]
     candidate["insert_keys"] = candidate.pop("replace_keys")

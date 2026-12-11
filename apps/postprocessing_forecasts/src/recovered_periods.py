@@ -15,6 +15,7 @@ import math
 import os
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pandas as pd
@@ -22,6 +23,7 @@ from src import api_writer, data_reader, ensemble_calculator
 
 VALUES = ("forecasted_discharge", "q05", "q25", "q75", "q95")
 MODELS = ("TFT", "TIDE", "TSMIXER")
+_INCOMPLETE_EXACT_MEMBER = object()
 
 
 def _finite(row):
@@ -229,6 +231,497 @@ def _repair(config, issue, code, models, forecast_date, client, deadline):
             raise RuntimeError("Ensemble composition read-back mismatch")
 
 
+def _read_exact_member(client, config, issue, code, model, deadline):
+    """Return an exact aggregate or distinguish incomplete data from confirmed absence."""
+    _check_deadline(deadline)
+    if model == "LR":
+        status, raw, reason = data_reader.read_lr_forecasts_for_recovery(
+            client, [code], config.name, issue, issue, issue, total_deadline=deadline
+        )
+    else:
+        status, raw, reason = data_reader.read_day_forecasts_for_recovery(
+            client, [code], model, issue, issue, issue, total_deadline=deadline
+        )
+    if status not in (data_reader.RECOVERY_STATUS_COMPLETE, data_reader.RECOVERY_STATUS_EMPTY):
+        raise RuntimeError(f"{model} source read blocked: {reason}")
+    if raw is None:
+        raise RuntimeError(f"{model} source response missing")
+    if raw.empty:
+        return None
+
+    if model == "LR":
+        frame, _ = data_reader._normalize_lr_forecasts(raw, config.name)
+        if len(frame) != 1:
+            return _INCOMPLETE_EXACT_MEMBER
+        median = frame.iloc[0]["forecasted_discharge"]
+        if pd.isna(median) or not math.isfinite(float(median)):
+            return _INCOMPLETE_EXACT_MEMBER
+    else:
+        targets = pd.date_range(pd.Timestamp(issue) + dt.timedelta(days=1), periods=11)
+        if (
+            len(raw) != len(targets)
+            or set(pd.to_datetime(raw["target"])) != set(targets)
+            or not raw["flag"].isin((0, 4)).all()
+            or not raw.apply(_finite, axis=1).all()
+        ):
+            return _INCOMPLETE_EXACT_MEMBER
+        frame = data_reader._normalize_ml_forecasts(raw, model, config.name)
+        if len(frame) != 1 or not _finite(frame.iloc[0]):
+            return _INCOMPLETE_EXACT_MEMBER
+
+    frame = frame.copy()
+    frame["model_short"] = frame["model_short"].str.upper()
+    row = frame.iloc[0]
+    if row["code"] != code or row["date"] != pd.Timestamp(issue) or row["model_short"] != model:
+        raise RuntimeError("Exact source escaped the planned issue, station or model")
+    return frame
+
+
+def _virtual_json_object(pairs):
+    """Invalidate repeated keys without rejecting unrelated station definitions."""
+    result = {}
+    for key, value in pairs:
+        result[key] = None if key in result else value
+    return result
+
+
+def _read_exact_virtual_instructions():
+    filename = os.getenv("ieasyforecast_virtual_stations")
+    if not filename:
+        return {}
+    config_dir = Path(os.getenv("ieasyforecast_configuration_path", ""))
+    try:
+        with (config_dir / filename).open() as stream:
+            document = json.load(stream, object_pairs_hook=_virtual_json_object)
+    except (OSError, ValueError) as error:
+        raise ValueError("Cannot read virtual station configuration") from error
+    instructions = document.get("virtualStations") if isinstance(document, dict) else None
+    if not isinstance(instructions, dict):
+        raise ValueError("Invalid virtualStations configuration")
+    return instructions
+
+
+def _ordered_exact_virtual_rules(instructions, codes):
+    order = {station: position for position, station in enumerate(instructions)}
+    snapshot = {}
+
+    def validate(station):
+        rule = instructions[station]
+        if not isinstance(rule, dict) or rule.get("combinationFunction") != "sum":
+            raise ValueError(f"Invalid virtual station sum instruction for {station!r}")
+        weights = rule.get("weightByStation")
+        if not isinstance(weights, dict) or not weights:
+            raise ValueError(f"Missing virtual station contributor weights for {station!r}")
+        for contributor, weight in weights.items():
+            if (
+                not contributor
+                or contributor.strip() != contributor
+                or type(weight) not in (int, float)
+                or not math.isfinite(weight)
+                or weight < 0
+            ):
+                raise ValueError(f"Invalid virtual station contributor or weight for {station!r}")
+            if contributor in order:
+                if order[contributor] >= order[station]:
+                    raise ValueError(
+                        f"Virtual station {station!r} refers to itself or a later rule"
+                    )
+                if contributor not in snapshot:
+                    validate(contributor)
+        snapshot[station] = rule
+
+    for code in codes:
+        if code in instructions and code not in snapshot:
+            validate(code)
+    return snapshot
+
+
+def _read_exact_virtual_selection(config):
+    config_dir = Path(os.getenv("ieasyforecast_configuration_path", ""))
+    try:
+        with (config_dir / os.getenv(config.station_selection_env, "")).open() as stream:
+            selection = json.load(stream, object_pairs_hook=_virtual_json_object)
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"Cannot read {config.name} station selection for virtual recovery"
+        ) from error
+    stations = selection.get("stationsID") if isinstance(selection, dict) else None
+    if not isinstance(stations, (list, dict)) or any(
+        type(station) not in (str, int) for station in stations
+    ):
+        raise ValueError(f"Invalid {config.name} station selection for virtual recovery")
+    return frozenset(str(station) for station in stations)
+
+
+def _load_exact_virtual_config(config, code):
+    """Snapshot the target's ordered rules and the horizon's selected stations."""
+    snapshot = _ordered_exact_virtual_rules(_read_exact_virtual_instructions(), (code,))
+    if not snapshot:
+        return {}, frozenset()
+    selected_stations = _read_exact_virtual_selection(config)
+    return (snapshot, selected_stations) if code in selected_stations else ({}, frozenset())
+
+
+def plan_exact_issue_capabilities(config, day_models):
+    """Resolve eligible DAY inputs for each selected station before replay.
+
+    The DAY roster maps supported model names to their exact forecast keys.
+    A model is eligible at a selected virtual station if its own DAY key is
+    planned or all weighted contributors are available for that model. Native
+    contributor keys have to be selected for this horizon. Earlier virtual
+    stations may supply calculated inputs without appearing in the selection.
+    """
+    from postprocessing_operational import _read_station_codes
+
+    if config.name not in ("pentad", "decad"):
+        raise ValueError("Exact period planning requires a short-term forecast horizon")
+    if not isinstance(day_models, Mapping) or not day_models.keys() <= set(MODELS):
+        raise ValueError("Invalid exact DAY capability roster")
+    direct = {}
+    for model, codes in day_models.items():
+        if not isinstance(codes, (list, tuple)) or any(type(code) is not str for code in codes):
+            raise ValueError("Exact DAY capability requires string station codes")
+        direct[model] = set(codes)
+        if len(direct[model]) != len(codes):
+            raise ValueError("Duplicate station in exact DAY capability roster")
+
+    selected = _read_exact_virtual_selection(config)
+    ordinary = _read_station_codes(config)
+    if len(ordinary) != len(selected) or set(ordinary) != selected:
+        raise ValueError("Ordinary station selection is inconsistent for exact period planning")
+    instructions = _ordered_exact_virtual_rules(_read_exact_virtual_instructions(), ordinary)
+    codes = set(selected).union(*direct.values(), instructions)
+    for rule in instructions.values():
+        codes.update(rule["weightByStation"])
+    numeric_codes = {}
+    for code in codes:
+        if not code or code.strip() != code or not code.isprintable():
+            raise ValueError("Invalid station code for exact period planning")
+        if code.isascii() and code.isdecimal():
+            numeric = code.lstrip("0") or "0"
+            if numeric_codes.setdefault(numeric, code) != code:
+                raise ValueError("Ambiguous padded station aliases for exact period planning")
+
+    roster = {}
+    for model in sorted(direct):
+        available = direct[model].intersection(selected)
+        for station, rule in instructions.items():
+            if rule["weightByStation"].keys() <= available:
+                available.add(station)
+        for station in selected.intersection(available):
+            roster.setdefault(station, []).append(model)
+    return {station: tuple(roster[station]) for station in sorted(roster)}
+
+
+def _read_exact_virtual_member(
+    client, config, issue, code, model, deadline, instructions, selected_stations
+):
+    """Resolve complete contributors using the standard weighting at each virtual station."""
+    import setup_library as sl
+
+    sources = {}
+
+    def resolve(station):
+        if station in sources:
+            return sources[station]
+        # The caller already checked the target. Scheduled raw reads include only selected stations.
+        member = None
+        if station != code and station in selected_stations:
+            member = _read_exact_member(client, config, issue, station, model, deadline)
+        if member is not None:
+            sources[station] = (
+                member
+                if member is not _INCOMPLETE_EXACT_MEMBER and _finite(member.iloc[0])
+                else None
+            )
+            return sources[station]
+
+        rule = instructions.get(station)
+        sources[station] = None
+        if rule is not None:
+            contributors = [resolve(contributor) for contributor in rule["weightByStation"]]
+            if all(frame is not None for frame in contributors):
+                _check_deadline(deadline)
+                combined = sl.calculate_virtual_stations_data(
+                    pd.concat(contributors, ignore_index=True), instructions={station: rule}
+                )
+                weighted = combined.loc[combined["code"].eq(station)]
+                if len(weighted) > 1:
+                    raise RuntimeError("Ambiguous exact virtual member")
+                if len(weighted) == 1 and _finite(weighted.iloc[0]):
+                    sources[station] = weighted
+        return sources[station]
+
+    return resolve(code)
+
+
+def _exact_destination(frame, model, expected, allow_empty):
+    if frame.empty:
+        return "writable"
+    row = frame.iloc[0]
+    if _finite(row) and (model not in ("NE", "EM") or _members(row["composition"]) == expected):
+        return "healthy"
+    if allow_empty and row[list(VALUES)].isna().all() and not _members(row["composition"]):
+        return "writable"
+    return "protected"
+
+
+def _build_exact_product(config, issue, code, model, members, deadline):
+    """Apply the standard aggregation rules to the complete planned source set."""
+    if model == "NE":
+        members = config.neural_ensemble_func(members)
+    elif model == "EM":
+        _check_deadline(deadline)
+        skills = data_reader._read_skill_metrics_api(config.name, codes=[code], strict=True)
+        if skills is None:
+            raise RuntimeError("Skill read failed")
+        if skills.empty:
+            return None
+        skills = skills.copy()
+        skills["model_short"] = skills["model_short"].str.upper()
+        skills = skills.loc[
+            skills["code"].eq(code)
+            & pd.to_numeric(skills[config.period_col], errors="coerce").eq(
+                data_reader._period_in_year_for_date(issue + dt.timedelta(days=1), config.name)
+            )
+        ]
+        if skills.empty:
+            return None
+        members, _ = ensemble_calculator.create_ensemble_forecasts(
+            forecasts=members,
+            skill_stats=skills,
+            period_col=config.period_col,
+            period_in_month_col=config.period_in_month_col,
+            get_period_in_month_func=config.get_period_func,
+        )
+    return members.loc[members["model_short"].eq(model)]
+
+
+def plan_exact_issue_members(
+    config, issue, code, expected_ml_models, *, client, budget_seconds=300
+):
+    """Return exact product membership from verified sources for one configured station.
+
+    Call after the scheduled LR and exact DAY attempts. The caller supplies the
+    configured ML capabilities for this station, including computable virtual
+    members. Return None while one of those expected sources is incomplete.
+    LR contributes only to EM, which may qualify using skilled ML alone.
+    """
+    from postprocessing_operational import _read_station_codes
+
+    boundary_checks = {
+        "pentad": data_reader._is_pentad_boundary,
+        "decad": data_reader._is_decad_boundary,
+    }
+    if (
+        type(issue) is not dt.date
+        or config.name not in boundary_checks
+        or not boundary_checks[config.name](issue)
+    ):
+        raise ValueError("Issue is not a boundary for the requested horizon")
+    if code not in _read_station_codes(config):
+        raise ValueError("Station is outside the configured horizon")
+    if not math.isfinite(budget_seconds) or budget_seconds <= 0:
+        raise ValueError("Recovery budget must be finite and positive")
+
+    expected = sorted(set(expected_ml_models))
+    if not set(expected).issubset(MODELS):
+        raise ValueError("Unsupported exact ML source")
+    if not expected:
+        return {}
+
+    deadline = time.monotonic() + min(budget_seconds, 300)
+    instructions, selected = _load_exact_virtual_config(config, code)
+    sources = {}
+    for model in (*expected, "LR"):
+        member = _read_exact_member(client, config, issue, code, model, deadline)
+        if member is None and instructions:
+            member = _read_exact_virtual_member(
+                client, config, issue, code, model, deadline, instructions, selected
+            )
+        if member is None or member is _INCOMPLETE_EXACT_MEMBER:
+            if model != "LR":
+                return None
+        else:
+            sources[model] = member
+
+    planned = {model: (model,) for model in expected}
+    for model, source_models in (("NE", expected), ("EM", list(sources))):
+        inputs = pd.concat(
+            [sources[source_model] for source_model in source_models], ignore_index=True
+        )
+        frame = _build_exact_product(config, issue, code, model, inputs, deadline)
+        if frame is not None and not frame.empty:
+            if len(frame) != 1 or not _finite(frame.iloc[0]):
+                raise RuntimeError("Invalid exact ensemble membership")
+            planned[model] = tuple(sorted(_members(frame.iloc[0]["composition"])))
+    return planned
+
+
+def repair_exact_issue(
+    config,
+    issue: dt.date,
+    code: str,
+    *,
+    planned_members,
+    client,
+    write_lock,
+    approved_empty_models=(),
+    budget_seconds=300,
+):
+    """Fill specifically authorized derived keys for one issue, horizon and station.
+
+    planned_members maps each required destination model to its exact source
+    membership. Individual outputs require their own DAY member only. NE can
+    use configured DAY members, and EM can also use a planned LR source. The
+    caller owns destination eligibility and membership. A configured virtual
+    member with no direct data needs complete verified inputs derived from
+    the deployment's virtual rules and selected source stations.
+
+    The caller supplies a context manager for the shared forecast-write lock
+    (or retains that lock around this call). The client must read the same API
+    deployment used by the configured writer. All destination reads, writes,
+    and readbacks run under this lock; the API does not offer compare-and-swap.
+    """
+    if type(issue) is not dt.date or not isinstance(code, str) or not code or code.strip() != code:
+        raise ValueError("An exact issue date and station code are required")
+    boundary_checks = {
+        "pentad": data_reader._is_pentad_boundary,
+        "decad": data_reader._is_decad_boundary,
+    }
+    if config.name not in boundary_checks or not boundary_checks[config.name](issue):
+        raise ValueError("Issue is not a boundary for the requested horizon")
+    if not planned_members or not set(planned_members).issubset((*MODELS, "NE", "EM")):
+        raise ValueError("An explicit supported destination model scope is required")
+    allowed_empty = set(approved_empty_models)
+    if not allowed_empty.issubset(planned_members):
+        raise ValueError("Approved empty models must belong to the explicit destination scope")
+    planned_members = {model: set(members) for model, members in planned_members.items()}
+    for model, members in planned_members.items():
+        allowed = (*MODELS, "LR") if model == "EM" else MODELS
+        if (
+            not members
+            or not members.issubset(allowed)
+            or (model in MODELS and members != {model})
+            or (model == "EM" and len(members) < 2)
+        ):
+            raise ValueError(f"Invalid source scope for {model}")
+    if not math.isfinite(budget_seconds) or budget_seconds <= 0:
+        raise ValueError("Recovery budget must be finite and positive")
+    summary = {"status": "complete", "written": [], "healthy": [], "pending": {}, "errors": {}}
+    if (
+        os.getenv("SAPPHIRE_TEST_ENV", "").lower() == "true"
+        or os.getenv("ML_FAILED_ISSUE_RECOVERY_ENABLED", "true").lower() == "false"
+    ):
+        return {**summary, "status": "disabled"}
+
+    deadline = time.monotonic() + min(budget_seconds, 300)
+    sources = {}
+    virtual_config = None
+    with write_lock:
+        for model, expected in planned_members.items():
+            try:
+                existing = _read(client, config, issue, code, model, issue, deadline)
+                state = _exact_destination(existing, model, expected, model in allowed_empty)
+                if state == "healthy":
+                    summary["healthy"].append(model)
+                    continue
+                if state == "protected":
+                    summary["pending"][model] = "existing record cannot be safely replaced"
+                    continue
+
+                for member in sorted(expected):
+                    if member not in sources:
+                        try:
+                            sources[member] = _read_exact_member(
+                                client, config, issue, code, member, deadline
+                            )
+                            if sources[member] is _INCOMPLETE_EXACT_MEMBER:
+                                sources[member] = None
+                            elif sources[member] is None:
+                                if virtual_config is None:
+                                    try:
+                                        virtual_config = _load_exact_virtual_config(config, code)
+                                    except Exception as error:
+                                        virtual_config = error
+                                if isinstance(virtual_config, Exception):
+                                    raise virtual_config
+                                instructions, selected_stations = virtual_config
+                                if instructions:
+                                    sources[member] = _read_exact_virtual_member(
+                                        client,
+                                        config,
+                                        issue,
+                                        code,
+                                        member,
+                                        deadline,
+                                        instructions,
+                                        selected_stations,
+                                    )
+                        except Exception as error:
+                            sources[member] = error
+                    if isinstance(sources[member], Exception):
+                        raise sources[member]
+                missing = sorted(member for member in expected if sources[member] is None)
+                if missing:
+                    summary["pending"][model] = f"incomplete sources: {', '.join(missing)}"
+                    continue
+                inputs = pd.concat(
+                    [sources[member] for member in sorted(expected)], ignore_index=True
+                )
+                frame = _build_exact_product(config, issue, code, model, inputs, deadline)
+                if frame is None or frame.empty:
+                    summary["pending"][model] = "planned product or required skill unavailable"
+                    continue
+                if len(frame) != 1:
+                    raise RuntimeError("Ambiguous exact product")
+                row = frame.iloc[0]
+                if model in ("NE", "EM") and _members(row.get("composition")) != expected:
+                    summary["pending"][model] = "ensemble is missing planned members or skill"
+                    continue
+                target = issue + dt.timedelta(days=1)
+                if (
+                    row["code"] != code
+                    or row["date"] != pd.Timestamp(issue)
+                    or row["model_short"] != model
+                    or pd.to_numeric(row[config.period_in_month_col])
+                    != data_reader._period_in_month_for_date(target, config.name)
+                    or pd.to_numeric(row[config.period_col])
+                    != data_reader._period_in_year_for_date(target, config.name)
+                    or not _finite(row)
+                ):
+                    raise RuntimeError("Invalid exact product scope or values")
+
+                fresh = _read(client, config, issue, code, model, issue, deadline)
+                state = _exact_destination(fresh, model, expected, model in allowed_empty)
+                if state == "healthy":
+                    summary["healthy"].append(model)
+                    continue
+                if state == "protected":
+                    summary["pending"][model] = "destination changed before write"
+                    continue
+                _check_deadline(deadline)
+                if api_writer._write_combined_forecast_to_api(frame, config.name) is not True:
+                    raise RuntimeError("Period API writer did not confirm success")
+                persisted = _read(client, config, issue, code, model, issue, deadline)
+                if _exact_destination(persisted, model, expected, False) != "healthy" or not all(
+                    math.isclose(
+                        float(persisted.iloc[0][key]), float(row[key]), rel_tol=1e-9, abs_tol=1e-9
+                    )
+                    for key in VALUES
+                ):
+                    raise RuntimeError("Exact period read-back failed")
+                summary["written"].append(model)
+            except Exception as error:
+                summary["errors"][model] = str(error)
+
+    if summary["errors"]:
+        summary["status"] = "error"
+    elif summary["pending"]:
+        summary["status"] = "pending"
+    return summary
+
+
 def consume_pending_recoveries(
     config,
     forecast_date,
@@ -239,6 +732,7 @@ def consume_pending_recoveries(
     max_dates=3,
     budget_seconds=300,
     latest_only=False,
+    excluded_issue_dates=(),
 ):
     """Consume at most three issue dates; failures leave their audit pending.
 
@@ -276,6 +770,8 @@ def consume_pending_recoveries(
         )
         while not boundary_check(latest_issue):
             latest_issue -= dt.timedelta(days=1)
+        if latest_issue in excluded_issue_dates:
+            return result
     pending = []
     date_last_attempt = {}
     unit_last_attempt = {}

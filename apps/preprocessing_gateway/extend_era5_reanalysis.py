@@ -15,7 +15,7 @@
 import logging
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
 
 # Custom Script for Data Gateway
@@ -37,6 +37,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from recap_weather_state import coordinated_weather_write
 
 # SAPPHIRE API client for writing to the SAPPHIRE preprocessing API
 try:
@@ -78,7 +79,9 @@ logger.setLevel(logging.INFO)
 is_leap_year = dg_utils.is_leap_year
 
 
-def _write_meteo_to_api(data: pd.DataFrame, meteo_type: str) -> bool:
+def _write_meteo_to_api(
+    data: pd.DataFrame, meteo_type: str, *, client=None, forecast_values=None
+) -> bool:
     """
     Write dashboard meteorological data to SAPPHIRE preprocessing API.
 
@@ -97,23 +100,25 @@ def _write_meteo_to_api(data: pd.DataFrame, meteo_type: str) -> bool:
     Returns:
         True if successful, False otherwise
     """
-    if not SAPPHIRE_API_AVAILABLE:
-        logger.warning("sapphire-api-client not installed, skipping meteo API write")
-        return False
+    strict = client is not None
+    if client is None:
+        if not SAPPHIRE_API_AVAILABLE:
+            logger.warning("sapphire-api-client not installed, skipping meteo API write")
+            return False
 
-    # Check if API writing is enabled (default: enabled)
-    api_enabled = os.getenv("SAPPHIRE_API_ENABLED", "true").lower() == "true"
-    if not api_enabled:
-        logger.info("SAPPHIRE API writing disabled via SAPPHIRE_API_ENABLED=false")
-        return False
+        # Check if API writing is enabled (default: enabled)
+        api_enabled = os.getenv("SAPPHIRE_API_ENABLED", "true").lower() == "true"
+        if not api_enabled:
+            logger.info("SAPPHIRE API writing disabled via SAPPHIRE_API_ENABLED=false")
+            return False
 
-    api_url = os.getenv("SAPPHIRE_API_URL", "http://localhost:8000")
-    client = SapphirePreprocessingClient(base_url=api_url)
+        api_url = os.getenv("SAPPHIRE_API_URL", "http://localhost:8000")
+        client = SapphirePreprocessingClient(base_url=api_url)
 
-    # Health check - non-blocking, skip if API unavailable
-    if not client.readiness_check():
-        logger.warning(f"SAPPHIRE API at {api_url} is not ready, skipping meteo write")
-        return False
+        # Health check - non-blocking, skip if API unavailable
+        if not client.readiness_check():
+            logger.warning(f"SAPPHIRE API at {api_url} is not ready, skipping meteo write")
+            return False
 
     if data.empty:
         logger.info(f"No meteo data to write to API ({meteo_type})")
@@ -140,13 +145,20 @@ def _write_meteo_to_api(data: pd.DataFrame, meteo_type: str) -> bool:
             logger.warning(f"Skipping meteo row with missing date: {row.to_dict()}")
             continue
 
+        code = str(row["code"])
+        value = (
+            round(float(row[value_col]), 3)
+            if value_col in row and pd.notna(row.get(value_col))
+            else None
+        )
+        if forecast_values is not None:
+            # A different control HRU may supply this key's forecast value.
+            value = forecast_values.get((code, date_obj.date()), value)
         record = {
             "meteo_type": meteo_type.upper(),  # API expects uppercase
-            "code": str(row["code"]),
+            "code": code,
             "date": date_obj.strftime("%Y-%m-%d"),
-            "value": round(float(row[value_col]), 3)
-            if value_col in row and pd.notna(row.get(value_col))
-            else None,
+            "value": value,
             "norm": round(float(row[norm_col]), 3)
             if norm_col in row and pd.notna(row.get(norm_col))
             else None,
@@ -159,6 +171,8 @@ def _write_meteo_to_api(data: pd.DataFrame, meteo_type: str) -> bool:
     # Write to API
     if records:
         count = client.write_meteo(records)
+        if strict and count != len(records):
+            raise RuntimeError("ERA5 dashboard API write did not acknowledge all records")
         logger.info(f"Successfully wrote {count} meteo records to SAPPHIRE API ({meteo_type})")
         print(f"SAPPHIRE API: Successfully wrote {count} meteo records ({meteo_type})")
         return True
@@ -535,7 +549,7 @@ def calculate_daily_norm(
     return daily_norm
 
 
-def main():
+def main(*, forecast_date: date | None = None, api_client=None, forecast_values=None):
     # --------------------------------------------------------------------
     # SETUP ENVIRONMENT
     # --------------------------------------------------------------------
@@ -547,6 +561,14 @@ def main():
     # Loads the environment variables from the .env file
     sl.load_environment()
 
+    if forecast_date is not None:
+        # The explicit publisher already holds the lease across QM and extension.
+        return _extend(forecast_date, api_client, forecast_values)
+    with coordinated_weather_write():
+        return _extend(forecast_date, api_client, forecast_values)
+
+
+def _extend(forecast_date, api_client, forecast_values):
     # output_path for reanalysis
     OUTPUT_PATH_REANALYSIS = os.path.join(
         os.getenv("ieasyforecast_intermediate_data_path"),
@@ -573,6 +595,10 @@ def main():
     # --------------------------------------------------------------------
     CONTROL_MEMBER_HRUS = os.getenv("ieasyhydroforecast_HRU_CONTROL_MEMBER")
     control_member_hrus = [str(x) for x in CONTROL_MEMBER_HRUS.split(",")]
+    read_options = {}
+    if forecast_date is not None:
+        control_member_hrus = [hru.strip() for hru in control_member_hrus]
+        read_options["dtype"] = {"code": str}
 
     for c_m in control_member_hrus:
         era5_reanalysis_P_file = os.path.join(OUTPUT_PATH_REANALYSIS, f"{c_m}_P_reanalysis.csv")
@@ -580,16 +606,16 @@ def main():
 
         # Read in the ERA5 Reanalysis Data
         logger.debug("Reading in the ERA5 Reanalysis Data")
-        era5_reanalysis_P = pd.read_csv(era5_reanalysis_P_file)
-        era5_reanalysis_T = pd.read_csv(era5_reanalysis_T_file)
+        era5_reanalysis_P = pd.read_csv(era5_reanalysis_P_file, **read_options)
+        era5_reanalysis_T = pd.read_csv(era5_reanalysis_T_file, **read_options)
 
         # Read in the Operational Data
         operational_P_file = os.path.join(OUTPUT_PATH_CM, f"{c_m}_P_control_member.csv")
         operational_T_file = os.path.join(OUTPUT_PATH_CM, f"{c_m}_T_control_member.csv")
 
         logger.debug("Reading in the Operational Data")
-        operational_P = pd.read_csv(operational_P_file)
-        operational_T = pd.read_csv(operational_T_file)
+        operational_P = pd.read_csv(operational_P_file, **read_options)
+        operational_T = pd.read_csv(operational_T_file, **read_options)
 
         # --------------------------------------------------------------------
         operational_P["date"] = pd.to_datetime(operational_P["date"])
@@ -619,7 +645,7 @@ def main():
         # CALCULATE DAILY NORM VALUES
         # --------------------------------------------------------------------
         logger.debug("Calculating Daily Norm Values for later display in dashboard")
-        current_year = datetime.now().year
+        current_year = forecast_date.year if forecast_date is not None else datetime.now().year
         daily_norm_P = calculate_daily_norm(era5_reanalysis_P, operational_P, "P", current_year)
         daily_norm_T = calculate_daily_norm(era5_reanalysis_T, operational_T, "T", current_year)
 
@@ -640,6 +666,25 @@ def main():
         # --------------------------------------------------------------------
         # WRITE TO SAPPHIRE API
         # --------------------------------------------------------------------
+        if forecast_date is not None:
+            for path in (era5_reanalysis_P_file, era5_reanalysis_T_file, norm_P_file, norm_T_file):
+                with open(path, "rb") as stream:
+                    os.fsync(stream.fileno())
+            directory_fd = os.open(OUTPUT_PATH_REANALYSIS, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            # Explicit Recap publication verifies the final combined API values.
+            if api_client is not None:
+                for variable, data in (("P", daily_norm_P), ("T", daily_norm_T)):
+                    expected = forecast_values[variable] if forecast_values is not None else None
+                    if not _write_meteo_to_api(
+                        data, variable, client=api_client, forecast_values=expected
+                    ):
+                        raise RuntimeError("ERA5 extension published no dashboard weather")
+            continue
+
         # Dashboard data (norms + current-year values) — always written
         try:
             written = _write_meteo_to_api(daily_norm_P, "P")

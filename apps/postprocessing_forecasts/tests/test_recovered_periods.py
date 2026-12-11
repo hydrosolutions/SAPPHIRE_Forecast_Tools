@@ -511,6 +511,37 @@ def test_latest_shared_issue_remains_current_for_decade(recovery, monkeypatch):
     assert json.loads(path.read_text())["pending_horizons"] == ["pentad"]
 
 
+def test_latest_exclusion_leaves_audit_for_current_issue_without_backtracking(
+    recovery, monkeypatch
+):
+    r = recovery
+    decade = r["audit"](dt.date(2026, 11, 10))
+    pentad = r["audit"](dt.date(2026, 11, 15))
+    before = pentad.read_bytes()
+    excluded = [dt.date(2026, 11, 15)]
+    calls = []
+    monkeypatch.setattr(rp, "_repair", lambda config, issue, *a: calls.append((config.name, issue)))
+
+    assert r["run"](latest_only=True, excluded_issue_dates=excluded) == {
+        "completed": 0,
+        "errors": [],
+    }
+    result = rp.consume_pending_recoveries(
+        replace(r["config"], name="decad"),
+        dt.date(2026, 11, 17),
+        latest_only=True,
+        excluded_issue_dates=excluded,
+        audit_dir=r["directory"],
+        client=object(),
+    )
+
+    assert result == {"completed": 1, "errors": []}
+    assert calls == [("decad", dt.date(2026, 11, 10))]
+    assert pentad.read_bytes() == before
+    assert not pentad.with_suffix(".lock").exists()
+    assert json.loads(decade.read_text())["pending_horizons"] == ["pentad"]
+
+
 def test_latest_failure_keeps_pending_for_retry(recovery, monkeypatch):
     path = recovery["audit"](dt.date(2026, 11, 15))
 
@@ -527,7 +558,18 @@ def test_latest_cli_uses_one_reference_and_drains_second_horizon_after_failure(m
     import recover_latest_periods as cli
 
     loads, calls = [], []
-    monkeypatch.setattr("sys.argv", ["recover_latest_periods.py", "--forecast-date", "2026-11-17"])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "recover_latest_periods.py",
+            "--forecast-date",
+            "2026-11-17",
+            "--exclude-issue-date",
+            "2026-11-15",
+            "--exclude-issue-date",
+            "2026-11-10",
+        ],
+    )
     monkeypatch.setattr(cli.sl, "load_environment", lambda: loads.append(True))
     monkeypatch.setenv("SAPPHIRE_PREDICTION_MODE", "BOTH")
     monkeypatch.setattr(cli, "_read_station_codes", lambda config: ["SYN-ONLY"])
@@ -542,6 +584,14 @@ def test_latest_cli_uses_one_reference_and_drains_second_horizon_after_failure(m
     assert cli.main() == 1
     assert loads == [True]
     assert calls == [
-        (name, dt.date(2026, 11, 17), {"codes": ["SYN-ONLY"], "latest_only": True})
+        (
+            name,
+            dt.date(2026, 11, 17),
+            {
+                "codes": ["SYN-ONLY"],
+                "latest_only": True,
+                "excluded_issue_dates": [dt.date(2026, 11, 15), dt.date(2026, 11, 10)],
+            },
+        )
         for name in ("pentad", "decad")
     ]

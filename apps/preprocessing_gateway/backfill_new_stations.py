@@ -27,6 +27,7 @@ forecast_dir = os.path.join(script_dir, "..", "iEasyHydroForecast")
 sys.path.append(forecast_dir)
 
 import setup_library as sl  # noqa: E402
+from recap_weather_state import coordinated_weather_write  # noqa: E402
 
 # SAPPHIRE API client
 try:
@@ -378,6 +379,11 @@ def main():
         logger.error("SAPPHIRE API at %s is not ready.", api_url)
         sys.exit(1)
 
+    with coordinated_weather_write():
+        return _backfill(api_url, client)
+
+
+def _backfill(api_url, client):
     intermediate_data_path = os.getenv("ieasyforecast_intermediate_data_path", "")
     reanalysis_subdir = os.getenv("ieasyhydroforecast_OUTPUT_PATH_REANALYSIS", "")
     snow_subdir = os.getenv("ieasyhydroforecast_OUTPUT_PATH_SNOW", "")

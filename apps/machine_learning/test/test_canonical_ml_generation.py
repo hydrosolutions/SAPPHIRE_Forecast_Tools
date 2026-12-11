@@ -510,6 +510,42 @@ class TestMakeMlForecastEntrypoint:
             "If n=6, gen_mode reverted to PENTAD (canonical_ml_mode not applied in make_forecast)."
         )
 
+    @pytest.mark.parametrize("mode", ["PENTAD", "DECAD"])
+    def test_coordinated_output_holds_forecast_write_lease(self, mode, tmp_path, monkeypatch):
+        from forecast_write_lease import ForecastWriteBusy, forecast_write_lease
+
+        model = "TFT"
+        _setup_scaler_fs(tmp_path, model)
+        _apply_make_forecast_patches(monkeypatch, model, mode, [], tmp_path)
+        monkeypatch.setenv("SAPPHIRE_DG_PROVIDER", "recap")
+        monkeypatch.setenv("SAPPHIRE_RECAP_COORDINATED_WEATHER", "true")
+        monkeypatch.setattr(make_forecast, "SAPPHIRE_API_AVAILABLE", True)
+
+        to_csv = pd.DataFrame.to_csv
+        steps = []
+
+        def guarded_write(frame, path, *args, **kwargs):
+            with pytest.raises(ForecastWriteBusy):
+                with forecast_write_lease(required=True, wait=False):
+                    pytest.fail("CSV write must hold the forecast lease")
+            steps.append("latest" if str(path).endswith("_latest.csv") else "archive")
+            return to_csv(frame, path, *args, **kwargs)
+
+        def guarded_api(*args, **kwargs):
+            with pytest.raises(ForecastWriteBusy):
+                with forecast_write_lease(required=True, wait=False):
+                    pytest.fail("API write must hold the forecast lease")
+            steps.append("api")
+            return True
+
+        monkeypatch.setattr(make_forecast, "_write_ml_forecast_to_api", guarded_api)
+        monkeypatch.setattr(make_forecast, "_check_ml_forecast_consistency", lambda *args: True)
+        monkeypatch.setattr(pd.DataFrame, "to_csv", guarded_write)
+
+        make_forecast.make_ml_forecast()
+
+        assert steps == ["latest", "api", "archive"]
+
     @pytest.mark.parametrize(
         ("mode", "use_api", "enabled"),
         [("PENTAD", False, True), ("DECAD", True, True), ("DECAD", True, False)],
@@ -589,6 +625,168 @@ class TestMakeMlForecastEntrypoint:
         assert forecast["forecast_date"].eq(issue).all()
         assert forecast["flag"].eq(0).all()
         assert forecast["Q50"].eq(3.0).all()
+
+    @pytest.mark.parametrize(
+        ("published_last_day", "same_backend"), [(10, True), (9, True), (10, False)]
+    )
+    def test_explicit_recap_date_and_shared_lease_reach_paired_api(
+        self, tmp_path, monkeypatch, published_last_day, same_backend
+    ):
+        import fcntl
+
+        from recap_weather_state import (
+            RecapWeatherState,
+            WeatherGeneration,
+            WeatherNotReady,
+            api_weather_backend,
+        )
+
+        model, mode = "TFT", "DECAD"
+        issue = pd.Timestamp("2026-12-10")
+        captured_n, inputs = [], []
+        real_prepare_forcing = make_forecast.prepare_forcing_data
+        _setup_scaler_fs(tmp_path, model)
+        monkeypatch.delitem(sys.modules, "forecast_library", raising=False)
+        forecast_library = importlib.import_module("forecast_library")
+        monkeypatch.setattr(make_forecast, "fl", forecast_library)
+        monkeypatch.setattr(make_forecast.utils_ml_forecast, "fl", forecast_library)
+        _apply_make_forecast_patches(monkeypatch, model, mode, captured_n, tmp_path)
+        monkeypatch.setattr(make_forecast, "prepare_forcing_data", real_prepare_forcing)
+        monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE", issue.date().isoformat())
+        monkeypatch.setenv("SAPPHIRE_DG_PROVIDER", "recap")
+        monkeypatch.setenv("SAPPHIRE_API_ENABLED", "true")
+        monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true")
+
+        first, last = (
+            (issue - pd.Timedelta(days=1)).date(),
+            (issue + pd.Timedelta(days=published_last_day)).date(),
+        )
+        state = RecapWeatherState(tmp_path)
+        generation = WeatherGeneration(
+            issue.date(),
+            issue.tz_localize("UTC").to_pydatetime(),
+            first,
+            last,
+            frozenset({"weather"}),
+            f"{api_weather_backend('http://localhost:8000')}.test-generation",
+        )
+        with state.writer() as writer:
+            writer.begin(generation)
+            writer.publish(generation)
+
+        def read_meteo(meteo_type, **kwargs):
+            inputs.append(meteo_type)
+            with state._lock_path.open("a+b") as competing_writer:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(competing_writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            dates = pd.date_range(issue - pd.Timedelta(days=20), last)
+            return pd.DataFrame({"code": "19999", "date": dates, "value": 3.0})
+
+        client = MagicMock()
+        client.base_url = "http://localhost:8000" if same_backend else "http://other-api:8000"
+        client.readiness_check.return_value = True
+        client.read_meteo.side_effect = read_meteo
+        monkeypatch.setattr(forecast_library, "SAPPHIRE_API_AVAILABLE", True)
+        monkeypatch.setattr(forecast_library, "_get_preprocessing_client", lambda: client)
+        monkeypatch.setattr(
+            make_forecast,
+            "get_predictor_class",
+            lambda model: _make_fake_predictor_class_fixed_date(captured_n, issue.date()),
+        )
+
+        with patch("make_forecast.datetime", wraps=datetime) as mocked_clock:
+            mocked_clock.datetime.now.return_value = (issue + pd.Timedelta(days=1)).to_pydatetime()
+            if published_last_day == 9 or not same_backend:
+                with pytest.raises(WeatherNotReady):
+                    make_forecast.make_ml_forecast()
+                assert inputs == captured_n == []
+                return
+            make_forecast.make_ml_forecast()
+            mocked_clock.datetime.now.assert_not_called()
+
+        assert inputs == ["T", "P"]
+        assert captured_n == [11]
+        persisted = pd.read_csv(tmp_path / "output" / model / "decad_TFT_forecast_latest.csv")
+        assert persisted["forecast_date"].eq(issue.date().isoformat()).all()
+
+    @pytest.mark.parametrize(
+        "case", ["pending", "ready", "wrong-issue", "short-snapshot", "leading-code"]
+    )
+    def test_explicit_same_day_child_rechecks_published_weather(self, tmp_path, monkeypatch, case):
+        from pathlib import Path
+
+        from recap_weather_state import RecapWeatherState, WeatherGeneration, api_weather_backend
+
+        from . import test_failed_issue_recovery_child as child
+
+        issue = datetime.date.fromisoformat(child.ISSUE_DATE)
+        code = f"00{child.CODE_A}" if case == "leading-code" else child.CODE_A
+        weather_codes = []
+        expected = issue - datetime.timedelta(days=1) if case == "wrong-issue" else issue
+        monkeypatch.setenv("SAPPHIRE_RECAP_WEATHER_ISSUE_DATE", expected.isoformat())
+        monkeypatch.setenv("SAPPHIRE_DG_PROVIDER", "recap")
+        monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true")
+        state = RecapWeatherState(tmp_path)
+        generation = WeatherGeneration(
+            issue,
+            datetime.datetime.combine(issue, datetime.time.min, tzinfo=datetime.UTC),
+            issue - datetime.timedelta(days=1),
+            issue + datetime.timedelta(days=10),
+            frozenset({"weather"}),
+            f"{api_weather_backend('http://localhost:9999')}.test-generation",
+        )
+        with state.writer() as writer:
+            writer.begin(generation)
+            if case != "pending":
+                writer.publish(generation)
+        _, request_path, response_path = child._write_request(
+            str(tmp_path), "TFT", code, issue.isoformat()
+        )
+        request = Path(request_path)
+        request.write_text(
+            json.dumps({**json.loads(request.read_text()), "same_day_weather": True})
+        )
+        predictor = child.FakePredictor()
+
+        def compute():
+            child._run_main_in_process(
+                str(tmp_path),
+                "TFT",
+                issue.isoformat(),
+                code,
+                request_path,
+                response_path,
+                predictor,
+                covariate_end_offset=9 if case == "short-snapshot" else 10,
+                use_real_weather_reader=True,
+                weather_codes=weather_codes,
+                api_write_raises=True,
+                csv_write_raises=True,
+            )
+
+        with child._ml_child_env_ctx():
+            if case == "pending":
+                with pytest.raises(SystemExit) as exc:
+                    compute()
+                assert exc.value.code == 3
+            elif case in {"wrong-issue", "short-snapshot"}:
+                pattern = (
+                    "forecast issue date"
+                    if case == "wrong-issue"
+                    else "required paired input coverage"
+                )
+                with pytest.raises(ValueError, match=pattern):
+                    compute()
+            else:
+                compute()
+
+        assert (
+            bool(predictor.predict_calls)
+            == Path(response_path).exists()
+            == (case in {"ready", "leading-code"})
+        )
+        if case == "leading-code":
+            assert weather_codes == [code]
 
     @pytest.mark.parametrize(
         "model,mode",

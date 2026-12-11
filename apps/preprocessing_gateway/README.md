@@ -283,12 +283,13 @@ Recap in another deployment. Recap uses the existing gateway API key and
 geometry IDs. `SAPPHIRE_RECAP_DG_URL` defaults to
 `https://recap.ieasyhydro.org/sdk`.
 
-Preprocessing uses the issue date's 00 UTC weather cycle for both control and
-ensemble forcing. Recap publishes that cycle around 10:20 UTC. Schedule the
-gateway after publication and let the preprocessing run complete before
-launching dependent forecasts. The current cycle typically provides 10 full
-days after the issue date. The ML application handles the temporary final-day
-weather fallback.
+For the Kyrgyz control-member forecast, preprocessing first requests the issue
+date's 00 UTC cycle. When that cycle cannot supply usable weather, the gateway
+tries the previous day's 12 UTC and 00 UTC cycles in that order. Each older
+candidate must cover the configured requests and the stations in the previous
+control files. Recap usually publishes the issue-day cycle around 10:20 UTC.
+The older-cycle fallback runs in the existing morning gateway job. The ML
+application retains its final-day weather imputation where configured.
 
 Recap publishes SWE and snow runoff (RoF). The snow stages select those
 variables from `ieasyhydroforecast_SNOW_VARS` and retain existing HS history.

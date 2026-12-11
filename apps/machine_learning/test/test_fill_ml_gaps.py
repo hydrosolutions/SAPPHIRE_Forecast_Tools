@@ -625,3 +625,42 @@ class TestCodeTypeMismatchFix:
             "Mismatch warning was emitted — astype(str) fix may be missing: "
             f"{[r.message for r in caplog.records]}"
         )
+
+
+def test_maintenance_gap_fill_preserves_existing_rows_for_excluded_issue(tmp_path, monkeypatch):
+    for key, value in {
+        **_BASE_ENV,
+        "ieasyforecast_intermediate_data_path": str(tmp_path),
+        "SAPPHIRE_RECAP_MAINTENANCE_EXCLUDED_ISSUES": "2024-01-03",
+    }.items():
+        monkeypatch.setenv(key, value)
+    path = tmp_path / "output" / "TFT" / "pentad_TFT_forecast.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "date,code,forecast_date,flag,Q50\n"
+        "2024-01-08,012345,2024-01-03,0,77.1250\n"
+        "2024-01-12,012345,2024-01-07,0,45.0\n"
+    )
+    forecast = _make_forecast_df(n_days=2)
+    forecast.loc[1, "forecast_date"] = pd.Timestamp("2024-01-05")
+    hindcast = _make_hindcast_df(start_date="2024-01-02")
+    hindcast.loc[0, "date"] = pd.Timestamp("2024-01-03")
+    writer = MagicMock(return_value=True)
+    monkeypatch.setattr(fill_ml_gaps, "SAPPHIRE_API_AVAILABLE", True)
+    monkeypatch.setattr(fill_ml_gaps, "get_permitted_station_codes", lambda: {"12345"})
+    monkeypatch.setattr(fill_ml_gaps, "_read_ml_forecasts_from_api", lambda **_: forecast)
+    monkeypatch.setattr(fill_ml_gaps, "call_hindcast_script", lambda *_: hindcast)
+    monkeypatch.setattr(fill_ml_gaps, "_write_ml_forecast_to_api", writer)
+
+    fill_ml_gaps.fill_ml_gaps()
+
+    writer.assert_called_once()
+    generated = writer.call_args.args[0]
+    assert set(generated["forecast_date"].dt.strftime("%Y-%m-%d")) == {"2024-01-02", "2024-01-04"}
+    assert pd.Timestamp("2024-01-03") in generated["date"].tolist()
+    archive = pd.read_csv(path, dtype=str, keep_default_na=False)
+    protected = archive.loc[archive["forecast_date"].eq("2024-01-03")]
+    assert protected[["code", "flag", "Q50"]].values.tolist() == [["012345", "0", "77.1250"]]
+    assert set(archive["forecast_date"]) == set(
+        pd.date_range("2024-01-01", "2024-01-05").strftime("%F")
+    )

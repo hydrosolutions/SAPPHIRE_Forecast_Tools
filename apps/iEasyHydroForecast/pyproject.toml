@@ -42,8 +42,10 @@ include = [
     "__init__.py",
     "forecast_day_imputation.py",
     "forecast_library.py",
+    "forecast_write_lease.py",
     "long_term_horizon_resolver.py",
     "probabilistic_metrics.py",
+    "recap_weather_state.py",
     "setup_library.py",
     "tag_library.py",
 ]

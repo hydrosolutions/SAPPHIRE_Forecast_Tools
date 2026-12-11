@@ -17,6 +17,9 @@ from src.recovered_long_term import consume_handoff
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--forecast-date", required=True, type=dt.date.fromisoformat)
+    parser.add_argument(
+        "--exclude-issue-date", action="append", type=dt.date.fromisoformat, default=[]
+    )
     parser.add_argument("--handoff", required=True)
     args = parser.parse_args()
     sl.load_environment()
@@ -25,7 +28,9 @@ def main():
     client = SapphirePostprocessingClient(
         base_url=os.getenv("SAPPHIRE_API_URL", "http://localhost:8000")
     )
-    result = consume_handoff(args.handoff, args.forecast_date, client)
+    result = consume_handoff(
+        args.handoff, args.forecast_date, client, excluded_issue_dates=args.exclude_issue_date
+    )
     print(json.dumps(result))
     return int(bool(result["errors"]))
 

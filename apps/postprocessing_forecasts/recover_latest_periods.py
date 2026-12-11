@@ -12,6 +12,9 @@ from src.recovered_periods import consume_pending_recoveries
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--forecast-date", required=True, type=dt.date.fromisoformat)
+    parser.add_argument(
+        "--exclude-issue-date", action="append", type=dt.date.fromisoformat, default=[]
+    )
     args = parser.parse_args()
     sl.load_environment()
     mode = os.getenv("SAPPHIRE_PREDICTION_MODE", "") or "BOTH"
@@ -27,6 +30,7 @@ def main():
                 args.forecast_date,
                 codes=_read_station_codes(config),
                 latest_only=True,
+                excluded_issue_dates=args.exclude_issue_date,
             )
             summary["completed"] += result["completed"]
             summary["errors"].extend(result["errors"])

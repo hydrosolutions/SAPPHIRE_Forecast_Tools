@@ -1,18 +1,32 @@
 #!/bin/bash
 # Dedicated latest-only repair; never invoke the image's maintenance CMD.
-# Usage: bash bin/run_latest_forecast_recovery.sh <env> [--reuse-existing-tunnel]
+# Usage: bash bin/run_latest_forecast_recovery.sh <env> [--reuse-existing-tunnel] [--exclude-issue-date YYYY-MM-DD]...
 umask 077
 source "$(dirname "$0")/utils/common_functions.sh"
 REUSE_TUNNEL=false
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "Usage: $0 <env> [--reuse-existing-tunnel]" >&2
+EXCLUDED_ISSUE_ARGS=()
+usage() {
+    echo "Usage: $0 <env> [--reuse-existing-tunnel] [--exclude-issue-date YYYY-MM-DD]..." >&2
     exit 2
-fi
-if [ "$#" -eq 2 ]; then
-    [ "$2" = --reuse-existing-tunnel ] || exit 2
-    REUSE_TUNNEL=true
-fi
-read_configuration "$1"
+}
+[ "$#" -ge 1 ] || usage
+RECOVERY_CONFIG=$1
+shift
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --reuse-existing-tunnel) REUSE_TUNNEL=true; shift ;;
+        --exclude-issue-date)
+            [ "$#" -ge 2 ] || usage
+            [[ "$2" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$2" != 0000-* ]] || usage
+            VALIDATED_ISSUE=$(date -u -d "$2" +%F 2>/dev/null || date -u -j -f %F "$2" +%F 2>/dev/null)
+            [ "$VALIDATED_ISSUE" = "$2" ] || usage
+            EXCLUDED_ISSUE_ARGS+=(--exclude-issue-date "$2")
+            shift 2
+            ;;
+        *) usage ;;
+    esac
+done
+read_configuration "$RECOVERY_CONFIG"
 FORECAST_DATE=$(date +%F) || exit 1
 RUN_ML=false
 case "${ieasyhydroforecast_run_ML_models:-false}" in true|True|TRUE) RUN_ML=true ;; esac
@@ -94,14 +108,14 @@ for MODEL in "${MODELS[@]}"; do
         -e "SAPPHIRE_MODEL_TO_USE=$MODEL" \
         "mabesa/sapphire-ml:${ieasyhydroforecast_backend_docker_image_tag}" \
         uv run recover_failed_forecasts.py --latest --forecast-date "$FORECAST_DATE" \
-        --models "$MODEL" --configured-stations --execute
+        --models "$MODEL" --configured-stations --execute "${EXCLUDED_ISSUE_ARGS[@]}"
     STATUS=$?
     [ "$STATUS" -eq 0 ] || OVERALL_STATUS=1
 done
 # Drain verified results even when a producer failed. No normal PP or skills.
 docker run --rm --network host "${MOUNTS[@]}" "${DOCKER_ENV[@]}" \
     "mabesa/sapphire-postprocessing:${ieasyhydroforecast_backend_docker_image_tag}" \
-    uv run recover_latest_periods.py --forecast-date "$FORECAST_DATE"
+    uv run recover_latest_periods.py --forecast-date "$FORECAST_DATE" "${EXCLUDED_ISSUE_ARGS[@]}"
 STATUS=$?
 [ "$STATUS" -eq 0 ] || OVERALL_STATUS=1
 fi
@@ -116,12 +130,14 @@ if [ "$RUN_LT" = true ]; then
     done
     docker run --rm --network host "${LT_MOUNTS[@]}" "${DOCKER_ENV[@]}" \
         "mabesa/sapphire-lt-forecasting:${ieasyhydroforecast_backend_docker_image_tag}" \
-        uv run recover_latest_forecasts.py --forecast-date "$FORECAST_DATE" --handoff "$LT_HANDOFF_CONTAINER"
+        uv run recover_latest_forecasts.py --forecast-date "$FORECAST_DATE" \
+        --handoff "$LT_HANDOFF_CONTAINER" "${EXCLUDED_ISSUE_ARGS[@]}"
     STATUS=$?
     [ "$STATUS" -eq 0 ] || OVERALL_STATUS=1
     docker run --rm --network host "${MOUNTS[@]}" "${DOCKER_ENV[@]}" \
         "mabesa/sapphire-postprocessing:${ieasyhydroforecast_backend_docker_image_tag}" \
-        uv run recover_latest_long_term.py --forecast-date "$FORECAST_DATE" --handoff "$LT_HANDOFF_CONTAINER"
+        uv run recover_latest_long_term.py --forecast-date "$FORECAST_DATE" \
+        --handoff "$LT_HANDOFF_CONTAINER" "${EXCLUDED_ISSUE_ARGS[@]}"
     STATUS=$?
     [ "$STATUS" -eq 0 ] || OVERALL_STATUS=1
 fi

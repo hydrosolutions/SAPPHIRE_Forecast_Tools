@@ -48,8 +48,10 @@ from scr.utils_ml_forecast import (
     _read_ml_forecasts_from_api,
     _write_ml_forecast_to_api,
     canonical_ml_mode,
+    exclude_maintenance_forecast_rows,
     get_permitted_station_codes,
     normalize_ml_csv_columns,
+    preserve_excluded_forecast_csv_rows,
 )
 
 # Local libraries, installed with pip install -e ./iEasyHydroForecast
@@ -64,6 +66,7 @@ sys.path.append(forecast_dir)
 
 # Import the setup_library module from the iEasyHydroForecast package
 import setup_library as sl
+from forecast_write_lease import maintenance_excluded_issue_dates
 
 
 def call_hindcast_script(
@@ -176,6 +179,7 @@ def fill_ml_gaps():
     # --------------------------------------------------------------------
     # Specify the path to the .env file
     sl.load_environment()
+    excluded_issues = maintenance_excluded_issue_dates()
 
     # --------------------------------------------------------------------
     # GET THE LATEST FORECAST
@@ -339,6 +343,9 @@ def fill_ml_gaps():
             )
             return
 
+        hindcast = exclude_maintenance_forecast_rows(hindcast, excluded_issues)
+        if excluded_issues and hindcast.empty:
+            return
         hindcast["forecast_date"] = pd.to_datetime(hindcast["forecast_date"])
         hindcast["code"] = hindcast["code"].astype(str)
 
@@ -372,6 +379,8 @@ def fill_ml_gaps():
         if len(all_filled_forecasts) > 0:
             filled_df = pd.concat(all_filled_forecasts, axis=0)
             if filled_df.empty:
+                if excluded_issues:
+                    return
                 logger.warning(
                     "fill_ml_gaps: %d gap intervals detected but 0 hindcast rows "
                     "matched — possible code-type or date-range mismatch",
@@ -405,10 +414,8 @@ def fill_ml_gaps():
 
         # CSV write (deprecated fallback — will be removed once API is sole store)
         forecast = normalize_ml_csv_columns(forecast)
-        forecast.to_csv(
-            os.path.join(PATH_FORECAST, prefix + "_" + MODEL_TO_USE + "_forecast.csv"),
-            index=False,
-        )
+        forecast = preserve_excluded_forecast_csv_rows(forecast, forecast_path, excluded_issues)
+        forecast.to_csv(forecast_path, index=False)
 
         if not api_ok and filled_df is not None and len(filled_df) > 0:
             logger.warning(
