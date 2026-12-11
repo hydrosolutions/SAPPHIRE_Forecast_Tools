@@ -57,6 +57,7 @@
 # --------------------------------------------------------------------
 # Import Libraries
 # --------------------------------------------------------------------
+import csv
 import errno
 import json
 import logging
@@ -69,6 +70,7 @@ from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
 
 import dg_utils
+import numpy as np
 import pandas as pd
 import requests
 
@@ -783,6 +785,101 @@ def _parse_ensemble_hru_list(raw_value: str | None) -> list[str]:
     return hrus
 
 
+def _prepare_mapped_control(raw, precipitation, temperature, issue, required_last_day):
+    """Check mapped P/T before publication and retain only a complete final day."""
+    dates = pd.date_range(issue - timedelta(days=1), raw["date"].max())
+    required = pd.Timestamp(required_last_day)
+    if dates.empty or dates[-1] < required:
+        raise RecapForcingError(
+            f"Mapped forcing does not cover the required day {required_last_day}"
+        )
+
+    codes = raw["code"].unique()
+    expected = pd.MultiIndex.from_product([dates, codes], names=["date", "code"])
+    complete = np.ones((len(dates), len(codes)), dtype=bool)
+    either_variable = np.zeros(complete.shape, dtype=bool)
+    for variable, data in (("P", precipitation), ("T", temperature)):
+        recent = data.loc[data["date"].isin(dates)].set_index(["date", "code"])[variable]
+        if not recent.index.is_unique:
+            raise RecapForcingError(f"{variable} contains duplicate station dates")
+        values = recent.reindex(expected).to_numpy(dtype=float, na_value=np.nan)
+        finite = np.isfinite(values.reshape(complete.shape))
+        complete &= finite
+        either_variable |= finite
+    if not complete[dates <= required].all():
+        raise RecapForcingError(f"Mapped forcing is incomplete through {required_last_day}")
+
+    final_day = pd.Timestamp(issue + timedelta(days=11))
+    if required < final_day <= dates[-1]:
+        missing = ~complete[dates.get_loc(final_day)]
+        if missing.any():
+            if either_variable[dates > final_day][:, missing].any():
+                raise RecapForcingError("Mapped forcing has an interior gap on day 11")
+            return (
+                precipitation.loc[precipitation["date"].le(required)],
+                temperature.loc[temperature["date"].le(required)],
+            )
+    return precipitation, temperature
+
+
+def _previous_control_codes(output_path: str, hrus: list[str]) -> dict[str, set[str]]:
+    """Collect exact station names from the last published control P/T files."""
+    codes_by_hru: dict[str, set[str]] = {hru: set() for hru in hrus}
+    for hru in hrus:
+        for variable in ("P", "T"):
+            path = os.path.join(output_path, f"{hru}_{variable}_control_member.csv")
+            try:
+                with open(path, encoding="utf-8", newline="") as control_file:
+                    rows = csv.reader(control_file, strict=True)
+                    header = next(rows, [])
+                    if len(header) != 3 or set(header) != {"date", variable, "code"}:
+                        raise csv.Error
+                    code_column = header.index("code")
+                    file_codes = set()
+                    for row in rows:
+                        if len(row) != len(header) or not row[code_column].strip():
+                            raise csv.Error
+                        file_codes.add(row[code_column])
+                    if not file_codes:
+                        raise csv.Error
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError, csv.Error):
+                raise RecapForcingError(
+                    "Unable to verify previously published control CSVs"
+                ) from None
+            codes_by_hru[hru].update(file_codes)
+    return codes_by_hru
+
+
+def _publish_control_member(output_path, hru, precipitation, temperature, forecast_date, recap):
+    """Write the ordinary control member files and meteo API records for one HRU."""
+    precipitation.to_csv(os.path.join(output_path, f"{hru}_P_control_member.csv"), index=False)
+    temperature.to_csv(os.path.join(output_path, f"{hru}_T_control_member.csv"), index=False)
+
+    options = {"recap_issue_date": forecast_date} if recap else {}
+    expect_publication = bool(recap) and _env_flag_is_true(
+        os.getenv("SAPPHIRE_API_ENABLED", "true")
+    )
+    for variable, data in (("P", precipitation), ("T", temperature)):
+        try:
+            written = _write_meteo_to_api(data, variable, hru, **options)
+            if written:
+                _check_meteo_consistency(data, variable, hru)
+            elif expect_publication:
+                logger.error("Recap published no %s forcing for HRU %s", variable, hru)
+                sys.exit(1)
+        except Exception as e:
+            logger.error(
+                "Failed to publish %s forcing for HRU %s: %s",
+                variable,
+                hru,
+                dg_utils.redact_api_key(str(e)),
+            )
+            if expect_publication:
+                sys.exit(1)
+
+
 # --------------------------------------------------------------------
 # MAIN
 # --------------------------------------------------------------------
@@ -915,6 +1012,33 @@ def main(forecast_date=None):
     # --------------------------------------------------------------------
     # CONTROL MEMBER MAPPING
     # --------------------------------------------------------------------
+    recap_controls = None
+    prepared_controls = []
+    if (
+        recap
+        and not ensembles_required
+        and os.getenv("ieasyhydroforecast_organization", "").strip().lower() == "kghm"
+        and os.getenv("SAPPHIRE_SYNC_MODE", "operational").strip().lower() == "operational"
+    ):
+        models = os.getenv("ieasyhydroforecast_available_ML_models", "").split(",")
+        impute_last_day = os.getenv(
+            "SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true"
+        ).lower() == "true" and "ARIMA" not in {model.strip() for model in models}
+        required_last_day = forecast_date + timedelta(days=10 if impute_last_day else 11)
+        try:
+            recap_controls = recap.select_operational_control_weather(
+                control_member_hrus,
+                spinup_start,
+                forecast_date,
+                required_last_day=required_last_day,
+                load_previous_control_codes=lambda: _previous_control_codes(
+                    OUTPUT_PATH_CM, control_member_hrus
+                ),
+            )
+        except RecapForcingError as exc:
+            logger.error("Recap control member download failed: %s", exc)
+            sys.exit(1)
+
     logger.info("=== Control member processing: %d HRUs ===", len(control_member_hrus))
     for cm_idx, c_m_hru in enumerate(control_member_hrus, 1):
         logger.info(
@@ -922,13 +1046,16 @@ def main(forecast_date=None):
         )
         print(f"Processing control member: HRU {c_m_hru}")
         if recap:
-            try:
-                transformed_data_file = recap.operational_weather(
-                    c_m_hru, spinup_start, forecast_date
-                )
-            except RecapForcingError as exc:
-                logger.error("Control member download failed for HRU %s: %s", c_m_hru, exc)
-                sys.exit(1)
+            if recap_controls is not None:
+                transformed_data_file = recap_controls[c_m_hru]
+            else:
+                try:
+                    transformed_data_file = recap.operational_weather(
+                        c_m_hru, spinup_start, forecast_date
+                    )
+                except RecapForcingError as exc:
+                    logger.error("Control member download failed for HRU %s: %s", c_m_hru, exc)
+                    sys.exit(1)
             last_day = transformed_data_file.groupby("code").date.max().min().date()
             transformed_data_file = transformed_data_file.loc[
                 transformed_data_file.date.le(pd.Timestamp(last_day))
@@ -1009,6 +1136,15 @@ def main(forecast_date=None):
             P_data = transformed_data_file[["date", "P", "code"]].copy()
             T_data = transformed_data_file[["date", "T", "code"]].copy()
 
+        if recap_controls is not None:
+            try:
+                P_data, T_data = _prepare_mapped_control(
+                    transformed_data_file, P_data, T_data, forecast_date, required_last_day
+                )
+            except RecapForcingError as exc:
+                logger.error("Mapped Recap control member is unusable for HRU %s: %s", c_m_hru, exc)
+                sys.exit(1)
+
         # check if there are nan values
 
         # TODO: check with Nikola what to do with Nan values, or what the expected amount of Nan values is
@@ -1022,33 +1158,19 @@ def main(forecast_date=None):
             print("Take Last Observation")
             T_data = dg_utils.fill_gaps_grouped(T_data, "T", ["code"], "interpolate")
 
-        P_data.to_csv(os.path.join(OUTPUT_PATH_CM, f"{c_m_hru}_P_control_member.csv"), index=False)
-        T_data.to_csv(os.path.join(OUTPUT_PATH_CM, f"{c_m_hru}_T_control_member.csv"), index=False)
-
-        options = {"recap_issue_date": forecast_date} if recap else {}
-        expect_publication = bool(recap) and _env_flag_is_true(
-            os.getenv("SAPPHIRE_API_ENABLED", "true")
-        )
-        for variable, data in (("P", P_data), ("T", T_data)):
-            try:
-                written = _write_meteo_to_api(data, variable, c_m_hru, **options)
-                if written:
-                    _check_meteo_consistency(data, variable, c_m_hru)
-                elif expect_publication:
-                    logger.error("Recap published no %s forcing for HRU %s", variable, c_m_hru)
-                    sys.exit(1)
-            except Exception as e:
-                logger.error(
-                    "Failed to publish %s forcing for HRU %s: %s",
-                    variable,
-                    c_m_hru,
-                    dg_utils.redact_api_key(str(e)),
-                )
-                if expect_publication:
-                    sys.exit(1)
+        if recap_controls is None:
+            _publish_control_member(OUTPUT_PATH_CM, c_m_hru, P_data, T_data, forecast_date, recap)
+        else:
+            prepared_controls.append((c_m_hru, P_data, T_data))
 
         # clear memory
         del transformed_data_file
+
+    # All Recap control HRUs must pass preflight before publishing any of them.
+    for hru, precipitation, temperature in prepared_controls:
+        _publish_control_member(
+            OUTPUT_PATH_CM, hru, precipitation, temperature, forecast_date, recap
+        )
 
     # --------------------------------------------------------------------
     # ENSEMBLE  MAPPING

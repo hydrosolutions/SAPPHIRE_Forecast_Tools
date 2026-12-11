@@ -1,6 +1,6 @@
 """Recap forcing contracts and cutover behaviour."""
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,9 +10,18 @@ import Quantile_Mapping_OP as quantile_mapping
 import recap_gateway
 import snow_data_operational
 from recap_client import ApiDataUnavailableError, ApiRequestError
-from recap_gateway import RecapForcingError, RecapGateway, recap_snow_variables, use_recap_gateway
+from recap_gateway import (
+    RecapForcingError,
+    RecapGateway,
+    RecapWeatherUnavailable,
+    recap_snow_variables,
+    use_recap_gateway,
+)
 
 ISSUE = date(2026, 11, 25)
+YESTERDAY = ISSUE - timedelta(days=1)
+DAY_10 = ISSUE + timedelta(days=10)
+DAY_11 = ISSUE + timedelta(days=11)
 
 
 def _raw(first_day, days, step, **geometries):
@@ -21,6 +30,27 @@ def _raw(first_day, days, step, **geometries):
         {**geometries, "source": "sample", "source_meta": "metadata", "source_run": time[0]},
         index=time.rename("time"),
     )
+
+
+def _control_export(
+    *,
+    forecast_run_date,
+    forecast_run_hour,
+    ifs_variable_name,
+    last_day=DAY_11,
+    codes=("00014",),
+    **kwargs,
+):
+    cycle = datetime.combine(forecast_run_date, time(forecast_run_hour), tzinfo=UTC)
+    value = 0.001 if ifs_variable_name == "tp" else 278.15
+    raw = _raw(YESTERDAY, (last_day - YESTERDAY).days + 1, 6, **dict.fromkeys(codes, value))
+    raw["source"] = "ifs"
+    raw.loc[raw.index < cycle, "source"] = "era5_land"
+    return raw.assign(source_run=cycle)
+
+
+def _missing_control_export():
+    return ApiDataUnavailableError("missing", url="private", params={}, status_code=400, body={})
 
 
 @pytest.fixture
@@ -82,6 +112,188 @@ def test_rejects_a_partial_weather_day_with_missing_basin_values(recap):
 
     with pytest.raises(RecapForcingError, match="lacks complete daily forcing"):
         recap.operational_weather("control", first, ISSUE)
+
+
+def test_operational_control_selection_keeps_nominal_conversion_and_geometry(recap):
+    export = recap.client.ecmwf.operational
+    export.side_effect = _control_export
+    load_previous = Mock(return_value={"control": {"00023"}})
+
+    result = recap.select_operational_control_weather(
+        ["control"],
+        YESTERDAY,
+        ISSUE,
+        required_last_day=DAY_11,
+        load_previous_control_codes=load_previous,
+    )
+
+    load_previous.assert_not_called()
+    assert list(result) == ["control"]
+    assert result["control"].to_dict("records") == [
+        {"date": day, "code": "00014", "P": 4.0, "T": 5.0}
+        for day in pd.date_range(YESTERDAY, DAY_11)
+    ]
+    assert [call.kwargs["ifs_variable_name"] for call in export.call_args_list] == ["tp", "2t"]
+    assert all(call.kwargs["forecast_run_date"] == ISSUE for call in export.call_args_list)
+    assert all(call.kwargs["forecast_run_hour"] == 0 for call in export.call_args_list)
+
+
+@pytest.mark.parametrize("failure", ["missing", "empty", "short"])
+def test_operational_control_uses_newest_complete_previous_cycle(recap, failure):
+    def fetch(**kwargs):
+        if kwargs["forecast_run_date"] == ISSUE:
+            if failure == "missing":
+                raise _missing_control_export()
+            raw = _control_export(**kwargs, last_day=DAY_10 - timedelta(days=1))
+            return raw.iloc[:0] if failure == "empty" else raw
+        if kwargs["forecast_run_hour"] != 12:
+            pytest.fail("previous 00Z must not be called when previous 12Z is complete")
+        return _control_export(**kwargs)
+
+    recap.client.ecmwf.operational.side_effect = fetch
+    result = recap.select_operational_control_weather(
+        ["control"], YESTERDAY, ISSUE, required_last_day=DAY_11
+    )
+
+    assert result["control"].date.min() == pd.Timestamp(YESTERDAY)
+    assert result["control"].date.max() == pd.Timestamp(DAY_11)
+
+
+def test_operational_control_restarts_all_hrus_and_keeps_observed_geometries(recap):
+    def fetch(**kwargs):
+        day, hour = kwargs["forecast_run_date"], kwargs["forecast_run_hour"]
+        second = kwargs["hru_code"] == "second"
+        temperature = kwargs["ifs_variable_name"] == "2t"
+        if (day, second, temperature) == (ISSUE, True, True):
+            raise _missing_control_export()
+        codes = ("00014", "00023") if second and hour != 12 else ("00014",)
+        raw = _control_export(**kwargs, codes=codes)
+        if not temperature:
+            raw[list(codes)] *= 3 if day == ISSUE else 2 if hour == 12 else 1
+        return raw
+
+    export = recap.client.ecmwf.operational
+    export.side_effect = fetch
+    load_previous = Mock(return_value={"first": {"00014"}})
+    result = recap.select_operational_control_weather(
+        ["first", "second"],
+        YESTERDAY,
+        ISSUE,
+        required_last_day=DAY_11,
+        load_previous_control_codes=load_previous,
+    )
+
+    load_previous.assert_called_once_with()
+    assert list(result) == ["first", "second"]
+    assert result["first"].P.eq(4.0).all()
+    assert result["second"].P.eq(4.0).all()
+    assert set(result["second"].code) == {"00014", "00023"}
+    assert [call.kwargs["hru_code"] for call in export.call_args_list[-4:]] == [
+        "first",
+        "first",
+        "second",
+        "second",
+    ]
+
+
+@pytest.mark.parametrize("last_day", [DAY_10, DAY_11])
+def test_operational_control_applies_exact_forecast_horizon(recap, last_day):
+    def fetch(**kwargs):
+        nominal = kwargs["forecast_run_date"] == ISSUE
+        return _control_export(**kwargs, last_day=DAY_10 if nominal else DAY_11)
+
+    export = recap.client.ecmwf.operational
+    export.side_effect = fetch
+    result = recap.select_operational_control_weather(
+        ["control"], YESTERDAY, ISSUE, required_last_day=last_day
+    )
+
+    assert result["control"].date.max() == pd.Timestamp(last_day)
+    assert export.call_args.kwargs["forecast_run_date"] == (
+        ISSUE if last_day == DAY_10 else YESTERDAY
+    )
+
+
+def test_operational_control_rejects_a_hole_on_imputable_day_and_trims_older_tail(recap):
+    def fetch(**kwargs):
+        nominal = kwargs["forecast_run_date"] == ISSUE
+        raw = _control_export(**kwargs, last_day=DAY_11 + timedelta(days=2))
+        gap = DAY_11 if nominal else DAY_11 + timedelta(days=1)
+        return raw.loc[raw.index.date != gap]
+
+    export = recap.client.ecmwf.operational
+    export.side_effect = fetch
+    result = recap.select_operational_control_weather(
+        ["control"], YESTERDAY, ISSUE, required_last_day=DAY_10
+    )
+
+    assert result["control"].date.max() == pd.Timestamp(DAY_11)
+    assert export.call_args.kwargs["forecast_run_date"] == YESTERDAY
+    assert export.call_args.kwargs["forecast_run_hour"] == 12
+
+
+@pytest.mark.parametrize("invalid", ["auth", "misclassified auth", "timestamps", "geometry values"])
+def test_operational_control_stops_on_hard_errors_without_logging_credentials(recap, invalid):
+    def fetch(**kwargs):
+        if invalid in ("auth", "misclassified auth"):
+            error = ApiRequestError if invalid == "auth" else ApiDataUnavailableError
+            raise error("synthetic-test-key", url="private", params={}, status_code=403, body={})
+        raw = _control_export(**kwargs)
+        if invalid == "timestamps":
+            return pd.concat([raw, raw.iloc[:1]])
+        return raw.assign(**{"00014": "synthetic-test-key"})
+
+    export = recap.client.ecmwf.operational
+    export.side_effect = fetch
+    with pytest.raises(RecapForcingError) as exc:
+        recap.select_operational_control_weather(
+            ["control"], YESTERDAY, ISSUE, required_last_day=DAY_10
+        )
+
+    assert not isinstance(exc.value, RecapWeatherUnavailable)
+    assert "synthetic-test-key" not in str(exc.value)
+    export.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "provenance",
+    [
+        {"source": "era5_land"},
+        {"source_run": None},
+        {"source_run": pd.Timestamp(YESTERDAY, tz="UTC")},
+    ],
+)
+def test_operational_control_stops_on_malformed_fallback_provenance(recap, provenance):
+    def fetch(**kwargs):
+        if kwargs["forecast_run_date"] == ISSUE:
+            raise _missing_control_export()
+        return _control_export(**kwargs).assign(**provenance)
+
+    export = recap.client.ecmwf.operational
+    export.side_effect = fetch
+    with pytest.raises(RecapForcingError, match="fallback") as exc:
+        recap.select_operational_control_weather(
+            ["control"], YESTERDAY, ISSUE, required_last_day=DAY_10
+        )
+
+    assert not isinstance(exc.value, RecapWeatherUnavailable)
+    assert export.call_count == 2
+    assert export.call_args.kwargs["forecast_run_hour"] == 12
+
+
+def test_operational_control_stops_after_three_missing_cycles(recap):
+    export = recap.client.ecmwf.operational
+    export.side_effect = _missing_control_export()
+
+    with pytest.raises(RecapWeatherUnavailable, match=str(ISSUE)):
+        recap.select_operational_control_weather(
+            ["control"], YESTERDAY, ISSUE, required_last_day=DAY_10
+        )
+
+    assert [
+        (call.kwargs["forecast_run_date"], call.kwargs["forecast_run_hour"])
+        for call in export.call_args_list
+    ] == [(ISSUE, 0), (YESTERDAY, 12), (YESTERDAY, 0)]
 
 
 def test_ensemble_keeps_every_member_on_the_same_weather_window(recap):
