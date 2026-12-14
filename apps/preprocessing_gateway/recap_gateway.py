@@ -23,6 +23,7 @@ _SNOW = {"SWE": "swe", "ROF": "rof"}
 _MIN_WEATHER_LEAD_DAYS = 10
 _MIN_SNOW_LEAD_DAYS = 8
 _DAY_GRIDS = {tuple(range(0, 24 * 60, cadence * 60)) for cadence in (1, 3, 6)}
+_IFS_NOON_TRANSITION_GRID = tuple(hour * 60 for hour in (0, 3, 6, 9, 12, 18))
 _RETRYABLE = (
     requests.exceptions.ConnectionError,
     requests.exceptions.ChunkedEncodingError,
@@ -128,17 +129,32 @@ def _numeric_values(raw: pd.DataFrame, *, strict: bool = False) -> pd.DataFrame:
     return numeric
 
 
-def _aggregate_days(values: pd.DataFrame, *, accumulate: bool) -> pd.DataFrame:
+def _aggregate_days(
+    values: pd.DataFrame, *, accumulate: bool, forecast_cycle: datetime | None = None
+) -> pd.DataFrame:
     """Aggregate only complete UTC days and retain missing values per shape."""
     day = values.index.normalize()
     minute = (values.index - day) // pd.Timedelta(minutes=1)
     full_days = (
         pd.Series(minute, index=day).groupby(level=0).agg(lambda hours: tuple(hours) in _DAY_GRIDS)
     )
+    mixed_day = None
+    if forecast_cycle is not None and forecast_cycle.hour == 12:
+        # At lead 144h, the noon IFS run shifts from 3h to 6h intervals.
+        transition_day = pd.Timestamp(forecast_cycle.date() + timedelta(days=6))
+        if tuple(minute[day == transition_day]) == _IFS_NOON_TRANSITION_GRID:
+            full_days.loc[transition_day] = True
+            mixed_day = transition_day
+
     values = values.loc[day.isin(full_days.index[full_days])].replace([np.inf, -np.inf], np.nan)
 
     grouped = values.groupby(values.index.normalize())
     daily = grouped.sum(min_count=1) if accumulate else grouped.mean()
+    if mixed_day is not None and not accumulate:
+        # Give each temperature value the weight of its interval.
+        durations = np.diff((*_IFS_NOON_TRANSITION_GRID, 24 * 60))
+        samples = grouped.get_group(mixed_day)
+        daily.loc[mixed_day] = samples.mul(durations, axis=0).sum() / durations.sum()
     daily = daily.where(grouped.count().eq(grouped.size(), axis=0)).dropna(how="all")
     daily.index.name = "date"
     return daily
@@ -217,10 +233,14 @@ def _control_values(raw: pd.DataFrame, fallback_cycle: datetime | None) -> pd.Da
 
 
 def _covered_control_weather(
-    p_values, t_values, issue, required_last_day, *, truncate_tail: bool
+    p_values, t_values, cycle, issue, required_last_day, *, truncate_tail: bool
 ) -> pd.DataFrame:
-    p = (_aggregate_days(p_values, accumulate=True) * 1000).replace([np.inf, -np.inf], np.nan)
-    t = (_aggregate_days(t_values, accumulate=False) - 273.15).replace([np.inf, -np.inf], np.nan)
+    p = (_aggregate_days(p_values, accumulate=True, forecast_cycle=cycle) * 1000).replace(
+        [np.inf, -np.inf], np.nan
+    )
+    t = (_aggregate_days(t_values, accumulate=False, forecast_cycle=cycle) - 273.15).replace(
+        [np.inf, -np.inf], np.nan
+    )
     dates = p.index.union(t.index)
     paired = p.reindex(dates).notna() & t.reindex(dates).notna()
     first_day = issue - timedelta(days=1)
@@ -288,8 +308,12 @@ def _select_weather_frame(
     if p_codes != t_codes:
         raise RecapForcingError("Recap precipitation and temperature cover different geometries")
 
-    p = (_aggregate_days(p_values, accumulate=True) * 1000).replace([np.inf, -np.inf], np.nan)
-    t = (_aggregate_days(t_values, accumulate=False) - 273.15).replace([np.inf, -np.inf], np.nan)
+    p = (_aggregate_days(p_values, accumulate=True, forecast_cycle=cycle) * 1000).replace(
+        [np.inf, -np.inf], np.nan
+    )
+    t = (_aggregate_days(t_values, accumulate=False, forecast_cycle=cycle) - 273.15).replace(
+        [np.inf, -np.inf], np.nan
+    )
     dates = p.index.union(t.index)
     paired = p.reindex(dates).notna() & t.reindex(dates).notna()
     window = paired.reindex(pd.date_range(start, end), fill_value=False)
@@ -411,7 +435,7 @@ class RecapGateway:
                             "Recap control weather is missing previously observed geometries"
                         )
                     frames[hru] = _covered_control_weather(
-                        p_values, t_values, issue, required_last_day, truncate_tail=fallback
+                        p_values, t_values, cycle, issue, required_last_day, truncate_tail=fallback
                     )
             except (_MissingExport, _InsufficientWeatherCoverage) as exc:
                 logger.info("Rejected Recap control cycle %s (%s)", cycle.isoformat(), exc)
