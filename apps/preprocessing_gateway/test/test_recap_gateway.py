@@ -351,6 +351,54 @@ def _select(recap, *, issue=ISSUE, lead=11, control_hrus=("control",), ensemble_
     )
 
 
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize(
+    ("day_offset", "hours", "expected_hour"),
+    [
+        (0, (0, 3, 6, 9, 12, 18), 12),
+        (0, (0, 3, 6, 12, 18), 0),
+        (-1, (0, 3, 6, 9, 12, 18), 0),
+    ],
+    ids=["documented-transition", "missing-interval", "wrong-day"],
+)
+def test_noon_cycle_validates_ifs_cadence_transition(recap, staged, day_offset, hours, expected_hour):
+    day = pd.Timestamp(YESTERDAY, tz="UTC") + pd.Timedelta(days=6 + day_offset)
+
+    def export(**kwargs):
+        run_date, hour, variable = _control_request(kwargs)
+        if run_date == ISSUE:
+            raise _missing_weather_export()
+        raw = _candidate_export(ISSUE, run_date, hour, variable)
+        if hour == 0:
+            return raw
+        # Recap timestamps precipitation at the start of its accumulation interval.
+        before_noon, after_noon = (0.001, 0.002) if variable == "tp" else (273.15, 285.15)
+        values = {
+            "00014": [before_noon if h < 12 else after_noon for h in hours],
+            "source": "ifs",
+            "source_run": pd.Timestamp(YESTERDAY, tz="UTC") + pd.Timedelta(hours=12),
+        }
+        mixed = pd.DataFrame(values, index=day + pd.to_timedelta(hours, unit="h"))
+        return pd.concat([raw.loc[raw.index.normalize() != day], mixed]).sort_index()
+
+    recap.client.ecmwf.operational.side_effect = export
+    if staged:
+        frame = _select(recap).control["control"]
+    else:
+        frame = recap.select_operational_control_weather(
+            ["control"], YESTERDAY, ISSUE, required_last_day=DAY_11
+        )["control"]
+
+    calls = recap.client.ecmwf.operational.call_args_list
+    assert calls[-1].kwargs["forecast_run_hour"] == expected_hour
+    row = frame.loc[frame.date == day.tz_localize(None)].iloc[0]
+    assert row["code"] == "00014"
+    expected_p, expected_t = (8.0, 6.0) if expected_hour == 12 else (4.0, 5.0)
+    assert row["P"] == pytest.approx(expected_p)
+    assert row["T"] == pytest.approx(expected_t)
+
+
 def test_select_current_cycle_stages_every_control_hru_without_ensemble(recap):
     def export(**kwargs):
         return _candidate_export(ISSUE, *_control_request(kwargs), codes=("00014", "00023"))
