@@ -1,6 +1,7 @@
 """Run the existing weather entry point with local CSVs and fake APIs."""
 
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -168,6 +169,178 @@ def test_operational_gateway_publishes_one_older_cycle_and_clears_stale_tail(gat
             assert records[-1]["value"] is None
             assert records[-1]["norm"] == 7.0
     assert not (root / "ensemble").exists()
+
+
+def _write_saved_weather(root, last_lead=10):
+    output = root / "control"
+    output.mkdir()
+    for hru, code in STATIONS.items():
+        for variable, value in (("P", 7.0), ("T", 8.0)):
+            data = pd.DataFrame(
+                {
+                    "date": pd.date_range(PREVIOUS, ISSUE + timedelta(days=last_lead)),
+                    variable: value,
+                    "code": code,
+                }
+            )
+            data.to_csv(output / f"{hru}_{variable}_control_member.csv", index=False)
+    return output
+
+
+@pytest.fixture
+def saved_gateway(gateway):
+    root, recap, meteo = gateway
+    recap.missing_nominal_hrus = set(STATIONS)
+    recap.older_last_day = 0
+    return _write_saved_weather(root), recap, meteo
+
+
+def test_gateway_reuses_saved_weather_when_all_remote_cycles_are_missing(
+    saved_gateway, monkeypatch, caplog
+):
+    output, recap, meteo = saved_gateway
+    (output.parent / "qmap_params").mkdir()
+    mapping = Mock(side_effect=AssertionError("Saved weather is already mapped"))
+    monkeypatch.setattr(qm.dg_utils, "do_quantile_mapping", mapping)
+    original = {
+        path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+        for path in output.iterdir()
+    }
+
+    assert _run() == 0
+
+    assert recap.calls == [
+        (day, hour, "control_a", "tp") for day, hour in [(ISSUE, 0), (PREVIOUS, 12), (PREVIOUS, 0)]
+    ]
+    mapping.assert_not_called()
+    assert len(meteo.batches) == 4
+    assert {(batch[0]["code"], batch[0]["meteo_type"]) for batch in meteo.batches} == {
+        (code, parameter) for code in STATIONS.values() for parameter in ("P", "T")
+    }
+    for batch in meteo.batches:
+        assert [row["date"] for row in batch[:-1]] == pd.date_range(
+            PREVIOUS, ISSUE + timedelta(days=10)
+        ).strftime("%Y-%m-%d").tolist()
+        assert {row["value"] for row in batch[:-1]} == {
+            7.0 if batch[0]["meteo_type"] == "P" else 8.0
+        }
+        assert batch[-1]["date"] == (ISSUE + timedelta(days=11)).isoformat()
+        assert batch[-1]["value"] is None
+    assert {
+        path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+        for path in output.iterdir()
+    } == original
+    assert "Used saved Recap control weather" in caplog.text
+
+
+def test_gateway_trims_partial_optional_last_day_from_saved_files_and_api(gateway):
+    root, recap, meteo = gateway
+    recap.missing_nominal_hrus = set(STATIONS)
+    recap.older_last_day = 0
+    output = _write_saved_weather(root, last_lead=11)
+    partial = output / "control_b_T_control_member.csv"
+    rows = partial.read_text().splitlines()
+    partial.write_text("\n".join(rows[:-1]) + "\n")
+    latest = (ISSUE + timedelta(days=11)).isoformat()
+    untrimmed = output / "control_a_P_control_member.csv"
+    original = untrimmed.read_bytes()
+
+    assert _run() == 0
+
+    assert untrimmed.read_bytes() == original
+    for variable in ("P", "T"):
+        frame = pd.read_csv(output / f"control_b_{variable}_control_member.csv")
+        assert frame["date"].max() == (ISSUE + timedelta(days=10)).isoformat()
+        records = [
+            row
+            for batch in meteo.batches
+            for row in batch
+            if row["meteo_type"] == variable and row["code"] == STATIONS["control_b"]
+        ]
+        assert records[-1]["date"] == latest
+        assert records[-1]["value"] is None
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "date", "value", "duplicate", "station", "gap", "required-last-day"]
+)
+def test_gateway_rejects_incomplete_saved_weather_before_any_publication(
+    saved_gateway, monkeypatch, damage
+):
+    output, _, meteo = saved_gateway
+    path = output / "control_b_T_control_member.csv"
+    rows = path.read_text().splitlines()
+    if damage == "missing":
+        path.unlink()
+    elif damage == "required-last-day":
+        monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "false")
+    else:
+        if damage == "date":
+            rows[-1] = rows[-1].replace(str(ISSUE + timedelta(days=10)), "2026-12-39")
+        elif damage == "value":
+            rows[-1] = rows[-1].replace(",8.0,", ",bad-value,")
+        elif damage == "duplicate":
+            rows.append(rows[-1])
+        elif damage == "station":
+            rows = [row.replace("00002", "2") for row in rows]
+        else:
+            rows.pop(3)
+        path.write_text("\n".join(rows) + "\n")
+    original = {path: path.read_bytes() for path in output.iterdir()}
+
+    assert _run() == 1
+
+    assert not meteo.batches
+    assert {path: path.read_bytes() for path in output.iterdir()} == original
+
+
+def test_gateway_rejects_saved_weather_missing_station_seen_in_remote_attempt(
+    saved_gateway, monkeypatch, caplog
+):
+    output, recap, meteo = saved_gateway
+    recap.older_first_hru_codes[12] = (STATIONS["control_a"], "0043")
+    recap.older_last_day = 9
+    original = {path: path.read_bytes() for path in output.iterdir()}
+
+    assert _run() == 1
+
+    assert "Saved control station coverage is incomplete for control_a" in caplog.text
+    assert not meteo.batches
+    assert {path: path.read_bytes() for path in output.iterdir()} == original
+
+
+def test_gateway_rejects_saved_files_changed_between_reads(saved_gateway, monkeypatch, caplog):
+    output, _, meteo = saved_gateway
+    changed = output / "control_a_P_control_member.csv"
+    read = qm._read_saved_control
+
+    def replace_after_read(path, variable):
+        frame = read(path, variable)
+        if Path(path) == changed:
+            replacement = changed.with_suffix(".replacement")
+            replacement.write_bytes(changed.read_bytes())
+            replacement.replace(changed)
+        return frame
+
+    monkeypatch.setattr(qm, "_read_saved_control", replace_after_read)
+
+    assert _run() == 1
+
+    assert not meteo.batches
+    assert "Saved control CSVs changed during validation" in caplog.text
+
+
+def test_gateway_fails_saved_fallback_when_api_acknowledgment_is_short(saved_gateway, caplog):
+    output, _, meteo = saved_gateway
+    original = {path: path.read_bytes() for path in output.iterdir()}
+    meteo.write_meteo = Mock(return_value=1)
+
+    assert _run() == 1
+
+    meteo.write_meteo.assert_called_once()
+    assert "Meteo API acknowledged 1 of" in caplog.text
+    assert "Used saved Recap control weather" not in caplog.text
+    assert {path: path.read_bytes() for path in output.iterdir()} == original
 
 
 @pytest.mark.parametrize(
