@@ -46,6 +46,14 @@ class _InsufficientWeatherCoverage(RecapForcingError):
 class RecapWeatherUnavailable(RecapForcingError):
     """No allowed weather cycle is published with sufficient coverage."""
 
+    def __init__(
+        self, message: str, *, expected_codes: Mapping[str, Collection[str]] | None = None
+    ):
+        super().__init__(message)
+        self.expected_codes = {
+            hru: frozenset(codes) for hru, codes in (expected_codes or {}).items()
+        }
+
 
 @dataclass(frozen=True)
 class RecapWeatherSelection:
@@ -450,7 +458,8 @@ class RecapGateway:
             return frames
 
         raise RecapWeatherUnavailable(
-            f"No Recap control cycle supplies issue {issue} through {required_last_day}"
+            f"No Recap control cycle supplies issue {issue} through {required_last_day}",
+            expected_codes=expected_codes,
         )
 
     def _control_exports(self, hru: str, start: date, run_date: date, run_hour: int):

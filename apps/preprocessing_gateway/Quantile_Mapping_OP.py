@@ -82,7 +82,12 @@ import requests
 # the full power of the tools is only available with access to the data gateway.
 # pip install git+https://github.com/hydrosolutions/sapphire-dg-client.git
 import sapphire_dg_client
-from recap_gateway import RecapForcingError, RecapGateway, use_recap_gateway
+from recap_gateway import (
+    RecapForcingError,
+    RecapGateway,
+    RecapWeatherUnavailable,
+    use_recap_gateway,
+)
 
 # SAPPHIRE API client for writing processed data to the API
 # Optional - if not installed, API writing is skipped
@@ -472,6 +477,10 @@ def _write_meteo_to_api(
     # Write to API
     if records:
         count = client.write_meteo(records)
+        if recap_issue_date and sync_mode.strip() == "operational" and count != len(records):
+            raise RecapForcingError(
+                f"Meteo API acknowledged {count} of {len(records)} {meteo_type} records"
+            )
         logger.info(
             f"Successfully wrote {count} meteo records to SAPPHIRE API ({meteo_type}, HRU {hru_code})"
         )
@@ -823,6 +832,20 @@ def _prepare_mapped_control(raw, precipitation, temperature, issue, required_las
     return precipitation, temperature
 
 
+def _control_csv_rows(path, variable):
+    with open(path, encoding="utf-8", newline="") as control_file:
+        rows = csv.reader(control_file, strict=True)
+        header = next(rows, [])
+        columns = ("date", "code", variable)
+        if len(header) != len(columns) or set(header) != set(columns):
+            raise csv.Error
+        date_index, code_index, value_index = (header.index(column) for column in columns)
+        for row in rows:
+            if len(row) != len(header) or not row[code_index].strip():
+                raise csv.Error
+            yield row[date_index], row[code_index], row[value_index]
+
+
 def _previous_control_codes(output_path: str, hrus: list[str]) -> dict[str, set[str]]:
     """Collect exact station names from the last published control P/T files."""
     codes_by_hru: dict[str, set[str]] = {hru: set() for hru in hrus}
@@ -830,19 +853,9 @@ def _previous_control_codes(output_path: str, hrus: list[str]) -> dict[str, set[
         for variable in ("P", "T"):
             path = os.path.join(output_path, f"{hru}_{variable}_control_member.csv")
             try:
-                with open(path, encoding="utf-8", newline="") as control_file:
-                    rows = csv.reader(control_file, strict=True)
-                    header = next(rows, [])
-                    if len(header) != 3 or set(header) != {"date", variable, "code"}:
-                        raise csv.Error
-                    code_column = header.index("code")
-                    file_codes = set()
-                    for row in rows:
-                        if len(row) != len(header) or not row[code_column].strip():
-                            raise csv.Error
-                        file_codes.add(row[code_column])
-                    if not file_codes:
-                        raise csv.Error
+                file_codes = {code for _, code, _ in _control_csv_rows(path, variable)}
+                if not file_codes:
+                    raise csv.Error
             except FileNotFoundError:
                 continue
             except (OSError, UnicodeError, csv.Error):
@@ -853,10 +866,58 @@ def _previous_control_codes(output_path: str, hrus: list[str]) -> dict[str, set[
     return codes_by_hru
 
 
-def _publish_control_member(output_path, hru, precipitation, temperature, forecast_date, recap):
+def _control_file_identity(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _read_saved_control(path, variable):
+    frame = pd.DataFrame(_control_csv_rows(path, variable), columns=["date", "code", variable])
+    if frame.empty or not frame["date"].str.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}").all():
+        raise ValueError("Invalid saved control dates")
+    frame["date"] = pd.to_datetime(frame["date"], format="%Y-%m-%d")
+    frame[variable] = pd.to_numeric(frame[variable].replace("", np.nan))
+    if frame.duplicated(["date", "code"]).any() or np.isinf(frame[variable]).any():
+        raise ValueError("Invalid saved control values")
+    return frame
+
+
+def _prepare_saved_controls(output_path, hrus, issue, required_last_day, expected_codes):
+    paths = {
+        (hru, variable): os.path.join(output_path, f"{hru}_{variable}_control_member.csv")
+        for hru in hrus
+        for variable in ("P", "T")
+    }
+    try:
+        before = {key: _control_file_identity(path) for key, path in paths.items()}
+        controls = {}
+        for hru in hrus:
+            precipitation = _read_saved_control(paths[hru, "P"], "P")
+            temperature = _read_saved_control(paths[hru, "T"], "T")
+            codes = set(precipitation["code"])
+            if codes != set(temperature["code"]) or not codes.issuperset(
+                expected_codes.get(hru, ())
+            ):
+                raise RecapForcingError(f"Saved control station coverage is incomplete for {hru}")
+            keys = pd.concat([precipitation[["date", "code"]], temperature[["date", "code"]]])
+            p_data, t_data = _prepare_mapped_control(
+                keys, precipitation, temperature, issue, required_last_day
+            )
+            controls[hru] = (p_data, t_data, p_data is not precipitation)
+        if any(_control_file_identity(path) != before[key] for key, path in paths.items()):
+            raise RecapForcingError("Saved control CSVs changed during validation")
+    except (OSError, ValueError, csv.Error):
+        raise RecapForcingError("Unable to read complete saved control CSVs") from None
+    return controls
+
+
+def _publish_control_member(
+    output_path, hru, precipitation, temperature, forecast_date, recap, *, write_csvs=True
+):
     """Write the ordinary control member files and meteo API records for one HRU."""
-    precipitation.to_csv(os.path.join(output_path, f"{hru}_P_control_member.csv"), index=False)
-    temperature.to_csv(os.path.join(output_path, f"{hru}_T_control_member.csv"), index=False)
+    if write_csvs:
+        precipitation.to_csv(os.path.join(output_path, f"{hru}_P_control_member.csv"), index=False)
+        temperature.to_csv(os.path.join(output_path, f"{hru}_T_control_member.csv"), index=False)
 
     options = {"recap_issue_date": forecast_date} if recap else {}
     expect_publication = bool(recap) and _env_flag_is_true(
@@ -1072,6 +1133,34 @@ def _run_quantile_mapping(API_KEY, forecast_date):
                     OUTPUT_PATH_CM, control_member_hrus
                 ),
             )
+        except RecapWeatherUnavailable as exc:
+            try:
+                saved_controls = _prepare_saved_controls(
+                    OUTPUT_PATH_CM,
+                    control_member_hrus,
+                    forecast_date,
+                    required_last_day,
+                    exc.expected_codes,
+                )
+            except RecapForcingError as saved_error:
+                logger.error("Recap control download failed: %s. %s", exc, saved_error)
+                sys.exit(1)
+            for hru, (precipitation, temperature, trimmed) in saved_controls.items():
+                _publish_control_member(
+                    OUTPUT_PATH_CM,
+                    hru,
+                    precipitation,
+                    temperature,
+                    forecast_date,
+                    recap,
+                    write_csvs=trimmed,
+                )
+            logger.warning(
+                "Used saved Recap control weather for issue %s, verified through %s",
+                forecast_date,
+                required_last_day,
+            )
+            sys.exit(0)
         except RecapForcingError as exc:
             logger.error("Recap control member download failed: %s", exc)
             sys.exit(1)
