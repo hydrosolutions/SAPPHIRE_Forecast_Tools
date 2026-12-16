@@ -22,7 +22,9 @@ _WEATHER = {"P": ("total_precipitation", "tp"), "T": ("2m_temperature", "2t")}
 _SNOW = {"SWE": "swe", "ROF": "rof"}
 _MIN_WEATHER_LEAD_DAYS = 10
 _MIN_SNOW_LEAD_DAYS = 8
-_DAY_GRIDS = {tuple(range(0, 24 * 60, cadence * 60)) for cadence in (1, 3, 6)}
+_IFS_EARLY_DAY_GRID = tuple(range(0, 24 * 60, 3 * 60))
+_IFS_LATE_DAY_GRID = tuple(range(0, 24 * 60, 6 * 60))
+_DAY_GRIDS = {tuple(range(0, 24 * 60, 60)), _IFS_EARLY_DAY_GRID, _IFS_LATE_DAY_GRID}
 _IFS_NOON_TRANSITION_GRID = tuple(hour * 60 for hour in (0, 3, 6, 9, 12, 18))
 _RETRYABLE = (
     requests.exceptions.ConnectionError,
@@ -137,20 +139,48 @@ def _numeric_values(raw: pd.DataFrame, *, strict: bool = False) -> pd.DataFrame:
     return numeric
 
 
+def _standalone_ifs_day_grid(day: date, cycle: datetime) -> tuple[int, ...]:
+    transition_day = cycle.date() + timedelta(days=6)
+    if day < transition_day:
+        return _IFS_EARLY_DAY_GRID
+    if day == transition_day and cycle.hour == 12:
+        return _IFS_NOON_TRANSITION_GRID
+    return _IFS_LATE_DAY_GRID
+
+
 def _aggregate_days(
-    values: pd.DataFrame, *, accumulate: bool, forecast_cycle: datetime | None = None
+    values: pd.DataFrame,
+    *,
+    accumulate: bool,
+    forecast_cycle: datetime | None = None,
+    require_ifs_cadence: bool = False,
 ) -> pd.DataFrame:
     """Aggregate only complete UTC days and retain missing values per shape."""
     day = values.index.normalize()
     minute = (values.index - day) // pd.Timedelta(minutes=1)
-    full_days = (
-        pd.Series(minute, index=day).groupby(level=0).agg(lambda hours: tuple(hours) in _DAY_GRIDS)
-    )
+    grids = pd.Series(minute, index=day).groupby(level=0).agg(tuple)
+    if require_ifs_cadence:
+        if forecast_cycle is None:
+            raise ValueError("Standalone IFS cadence validation requires a forecast cycle")
+        full_days = pd.Series(
+            [
+                grid == _standalone_ifs_day_grid(d.date(), forecast_cycle)
+                for d, grid in grids.items()
+            ],
+            index=grids.index,
+            dtype=bool,
+        )
+        off_grid = values.index != values.index.floor("h")
+        full_days.loc[day[off_grid].unique()] = False
+    else:
+        full_days = grids.isin(_DAY_GRIDS)
     mixed_day = None
     if forecast_cycle is not None and forecast_cycle.hour == 12:
         # At lead 144h, the noon IFS run shifts from 3h to 6h intervals.
         transition_day = pd.Timestamp(forecast_cycle.date() + timedelta(days=6))
-        if tuple(minute[day == transition_day]) == _IFS_NOON_TRANSITION_GRID:
+        if tuple(minute[day == transition_day]) == _IFS_NOON_TRANSITION_GRID and (
+            not require_ifs_cadence or full_days.loc[transition_day]
+        ):
             full_days.loc[transition_day] = True
             mixed_day = transition_day
 
@@ -302,6 +332,7 @@ def _select_weather_frame(
     expected: Collection[str],
     *,
     allow_final_day_fallback: bool,
+    require_ifs_cadence: bool = False,
 ) -> tuple[pd.DataFrame, date]:
     raw_values = []
     for raw in exports:
@@ -316,12 +347,21 @@ def _select_weather_frame(
     if p_codes != t_codes:
         raise RecapForcingError("Recap precipitation and temperature cover different geometries")
 
-    p = (_aggregate_days(p_values, accumulate=True, forecast_cycle=cycle) * 1000).replace(
-        [np.inf, -np.inf], np.nan
-    )
-    t = (_aggregate_days(t_values, accumulate=False, forecast_cycle=cycle) - 273.15).replace(
-        [np.inf, -np.inf], np.nan
-    )
+    p = (
+        _aggregate_days(
+            p_values, accumulate=True, forecast_cycle=cycle, require_ifs_cadence=require_ifs_cadence
+        )
+        * 1000
+    ).replace([np.inf, -np.inf], np.nan)
+    t = (
+        _aggregate_days(
+            t_values,
+            accumulate=False,
+            forecast_cycle=cycle,
+            require_ifs_cadence=require_ifs_cadence,
+        )
+        - 273.15
+    ).replace([np.inf, -np.inf], np.nan)
     dates = p.index.union(t.index)
     paired = p.reindex(dates).notna() & t.reindex(dates).notna()
     window = paired.reindex(pd.date_range(start, end), fill_value=False)
@@ -369,14 +409,25 @@ def _require_window(frame, grouping, start: date, end: date, label: str) -> None
         )
 
 
+def operational_control_cycles(issue: date) -> tuple[datetime, ...]:
+    yesterday = issue - timedelta(days=1)
+    return (
+        datetime.combine(issue, time(0), tzinfo=UTC),
+        datetime.combine(yesterday, time(12), tzinfo=UTC),
+        datetime.combine(yesterday, time(0), tzinfo=UTC),
+    )
+
+
 class RecapGateway:
     """Fetch the daily inputs used by the existing calibration and API writers."""
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, timeout_s: int = 90):
         host = os.getenv("SAPPHIRE_RECAP_DG_URL", _RECAP_URL).strip()
         if not host.startswith("https://"):
             raise ValueError("SAPPHIRE_RECAP_DG_URL must use HTTPS")
-        self.client = RecapClient(ApiClientConfig(base_url=host, api_key=api_key, timeout_s=90))
+        self.client = RecapClient(
+            ApiClientConfig(base_url=host, api_key=api_key, timeout_s=timeout_s)
+        )
 
     def _export_operational_control(self, **kwargs) -> pd.DataFrame:
         try:
@@ -407,8 +458,8 @@ class RecapGateway:
             raise ValueError("Invalid Recap control weather coverage window")
 
         expected_codes: dict[str, set[str]] = {hru: set() for hru in hrus}
-        for run_date, run_hour in ((issue, 0), (yesterday, 12), (yesterday, 0)):
-            cycle = datetime.combine(run_date, time(run_hour), tzinfo=UTC)
+        for cycle in operational_control_cycles(issue):
+            run_date, run_hour = cycle.date(), cycle.hour
             fallback = run_date != issue
             frames = {}
             try:
@@ -461,6 +512,40 @@ class RecapGateway:
             f"No Recap control cycle supplies issue {issue} through {required_last_day}",
             expected_codes=expected_codes,
         )
+
+    def standalone_control_weather(
+        self,
+        hru: str,
+        cycle: datetime,
+        start: date,
+        end: date,
+        expected: Collection[str],
+        *,
+        allow_final_day_fallback: bool,
+    ) -> pd.DataFrame:
+        exports = (
+            self.client.ecmwf.ifs_forecast(
+                hru_code=hru,
+                variable=variable,
+                run_date=cycle.date(),
+                run_hour=cycle.hour,
+                ifs_type="fc",
+                level_type="sfc",
+                grid_resolution="0p1",
+            )
+            for _, variable in _WEATHER.values()
+        )
+        frame, last_day = _select_weather_frame(
+            exports,
+            cycle,
+            start,
+            end,
+            "standalone control weather",
+            expected,
+            allow_final_day_fallback=allow_final_day_fallback,
+            require_ifs_cadence=True,
+        )
+        return frame.loc[frame.date.between(pd.Timestamp(start), pd.Timestamp(last_day))]
 
     def _control_exports(self, hru: str, start: date, run_date: date, run_hour: int):
         for era5, variable in _WEATHER.values():

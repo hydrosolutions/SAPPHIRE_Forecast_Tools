@@ -9,6 +9,8 @@ import pandas as pd
 import pytest
 import Quantile_Mapping_OP as qm
 import recap_gateway
+import requests
+from extend_era5_reanalysis import main as extend_reanalysis
 from recap_client import ApiDataUnavailableError
 
 ISSUE = date(2026, 12, 9)
@@ -20,6 +22,9 @@ PRIOR_CODES = {"P": "00003", "T": "00004"}
 class FakeRecap:
     def __init__(self):
         self.calls = []
+        self.ifs_calls = []
+        self.ifs_cycle = None
+        self.ifs_last_day = 11
         self.older_last_day = 10
         self.missing_nominal_hrus = {"control_b"}
         self.older_first_hru_codes = {12: (STATIONS["control_a"],)}
@@ -60,6 +65,24 @@ class FakeRecap:
                 "source_run": [cycle if day >= cycle else pd.NaT for day in dates],
             },
             index=dates,
+        )
+
+    def ifs_forecast(self, *, hru_code, variable, run_date, run_hour, **options):
+        self.ifs_calls.append((run_date, run_hour, hru_code, variable))
+        assert options == {"ifs_type": "fc", "level_type": "sfc", "grid_resolution": "0p1"}
+        if self.ifs_cycle != (run_date, run_hour):
+            raise ApiDataUnavailableError(
+                "missing", url="https://recap.invalid", params={}, status_code=400, body={}
+            )
+        cycle = pd.Timestamp(datetime.combine(run_date, time(run_hour), UTC))
+        end = pd.Timestamp(ISSUE, tz="UTC") + pd.Timedelta(days=self.ifs_last_day + 1)
+        transition = cycle + pd.Timedelta(days=6)
+        early = pd.date_range(cycle, transition, freq="3h")[:-1]
+        late = pd.date_range(transition, end, freq="6h", inclusive="left")
+        value = [0.0005] * len(early) + [0.001] * len(late) if variable == "tp" else 278.15
+        return pd.DataFrame(
+            {STATIONS[hru_code]: value, "source": "ifs", "source_run": cycle},
+            index=early.append(late),
         )
 
 
@@ -123,9 +146,9 @@ def gateway(tmp_path, monkeypatch):
     return tmp_path, recap, meteo
 
 
-def _run():
+def _run(issue=ISSUE):
     with pytest.raises(SystemExit) as exit_info:
-        qm.main(forecast_date=ISSUE)
+        qm.main(forecast_date=issue)
     return exit_info.value.code
 
 
@@ -147,6 +170,7 @@ def test_operational_gateway_publishes_one_older_cycle_and_clears_stale_tail(gat
     assert _run() == 0
 
     assert {(day, hour) for day, hour, _, _ in recap.calls} == {(ISSUE, 0), (PREVIOUS, 12)}
+    assert not recap.ifs_calls
     assert len(meteo.batches) == 4
     for hru, code in STATIONS.items():
         for variable, value in (("P", 4.0), ("T", 5.0)):
@@ -193,6 +217,190 @@ def saved_gateway(gateway):
     recap.missing_nominal_hrus = set(STATIONS)
     recap.older_last_day = 0
     return _write_saved_weather(root), recap, meteo
+
+
+@pytest.mark.parametrize(
+    ("cycle", "last_lead"),
+    [((ISSUE, 0), 11), ((PREVIOUS, 12), 11), ((PREVIOUS, 0), 11), ((PREVIOUS, 0), 10)],
+)
+def test_standalone_ifs_replaces_stale_tail_and_preserves_saved_prefix(
+    gateway, monkeypatch, cycle, last_lead
+):
+    root, recap, meteo = gateway
+    recap.missing_nominal_hrus = set(STATIONS)
+    recap.older_last_day = 0
+    recap.ifs_cycle = cycle
+    recap.ifs_last_day = last_lead
+    output = _write_saved_weather(root, last_lead=1)
+    params = root / "qmap_params"
+    params.mkdir()
+    reanalysis = root / "reanalysis"
+    reanalysis.mkdir()
+    monkeypatch.setenv("ieasyhydroforecast_OUTPUT_PATH_REANALYSIS", "reanalysis")
+    monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", str(last_lead == 10).lower())
+    last_day = ISSUE + timedelta(days=last_lead)
+    earlier = PREVIOUS - timedelta(days=1)
+    precise = "0.12345678901234567"
+    for hru, code in STATIONS.items():
+        for variable in ("P", "T"):
+            path = output / f"{hru}_{variable}_control_member.csv"
+            header, rows = path.read_text().split("\n", 1)
+            path.write_text(f"{header}\n{earlier},{precise},{code}\n{rows}")
+            (params / f"HRU{hru}_{variable}_params.csv").write_text(
+                f"code,a,b,wet_day\n{code},{2 if variable == 'P' else 1},1,0\n"
+            )
+            (reanalysis / f"{hru}_{variable}_reanalysis.csv").write_text(
+                f"date,{variable},code\n{last_day.replace(year=2025)},1.0,{code}\n"
+            )
+
+    assert _run() == 0
+
+    expected_cycles = [(ISSUE, 0), (PREVIOUS, 12), (PREVIOUS, 0)]
+    assert (
+        list(dict.fromkeys(call[:2] for call in recap.ifs_calls))
+        == expected_cycles[: expected_cycles.index(cycle) + 1]
+    )
+    assert recap.ifs_calls[-4:] == [(*cycle, hru, var) for hru in STATIONS for var in ("tp", "2t")]
+    assert len(meteo.batches) == 4
+    tail_start = PREVIOUS if cycle == (PREVIOUS, 0) else ISSUE
+    for hru, code in STATIONS.items():
+        for var, saved, mapped in (("P", 7.0, 8.0), ("T", 8.0, 5.0)):
+            data = pd.read_csv(
+                output / f"{hru}_{var}_control_member.csv",
+                dtype={"code": str},
+                float_precision="round_trip",
+            )
+            days = pd.date_range(PREVIOUS, last_day).strftime("%Y-%m-%d").tolist()
+            expected = [saved if day < tail_start.isoformat() else mapped for day in days]
+            assert list(data.columns) == ["date", var, "code"]
+            assert data.date.tolist() == [earlier.isoformat(), *days]
+            assert data.code.tolist() == [code] * len(data)
+            assert data[var].iloc[0] == float(precise)
+            assert data[var].iloc[1:].tolist() == pytest.approx(expected)
+            records = next(
+                batch
+                for batch in meteo.batches
+                if batch[0]["code"] == code and batch[0]["meteo_type"] == var
+            )
+            assert [record["date"] for record in records[: len(days)]] == days
+            assert [record["value"] for record in records[: len(days)]] == pytest.approx(expected)
+            if last_lead == 10:
+                assert records[-1]["value"] is None
+
+    extend_reanalysis(forecast_date=ISSUE)
+    dashboard = pd.read_csv(
+        reanalysis / "control_a_P_reanalysis_dashboard.csv", dtype={"code": str}
+    )
+    assert dashboard.loc[dashboard.date == last_day.isoformat(), "P"].tolist() == [8.0]
+
+    recap.ifs_cycle = None
+    monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "true")
+    meteo.batches.clear()
+    assert _run(ISSUE + timedelta(days=1)) == (0 if last_lead == 11 else 1)
+    assert len(meteo.batches) == (4 if last_lead == 11 else 0)
+    assert all(batch[-1]["date"] == last_day.isoformat() for batch in meteo.batches)
+
+
+@pytest.mark.parametrize(
+    ("damage", "saved_usable"),
+    [
+        ("station", True),
+        ("extra-station", True),
+        ("extra-station-seen", False),
+        ("join", True),
+        ("cadence", True),
+        ("off-grid", True),
+        ("short", True),
+        ("mapping", True),
+        ("mapping-type", True),
+        ("mapping-parameter", True),
+        ("mapping-key", True),
+        ("timeout", True),
+        ("short", False),
+        ("strict-short", False),
+    ],
+)
+def test_unusable_standalone_ifs_defers_to_saved_validation(
+    saved_gateway, monkeypatch, caplog, damage, saved_usable
+):
+    output, recap, meteo = saved_gateway
+    recap.ifs_cycle = (ISSUE, 0)
+    if damage in {"extra-station", "extra-station-seen", "mapping-key"}:
+        recap.ifs_cycle = (PREVIOUS, 0)
+    if damage == "extra-station-seen":
+        recap.older_last_day = 9
+        recap.older_first_hru_codes[12] = (STATIONS["control_a"], STATIONS["control_b"])
+    if damage == "cadence":
+        recap.ifs_cycle = (PREVIOUS, 12)
+    if damage == "short":
+        recap.ifs_last_day = 9
+    if damage == "strict-short":
+        recap.ifs_last_day = 10
+        monkeypatch.setenv("SAPPHIRE_ML_IMPUTE_LAST_WEATHER_DAY", "false")
+    download = recap.ifs_forecast
+
+    def damaged_download(**kwargs):
+        if damage == "timeout":
+            recap.ifs_calls.append(kwargs)
+            raise requests.Timeout("authenticated URL must not be logged")
+        frame = download(**kwargs)
+        if damage == "cadence":
+            transition = PREVIOUS + timedelta(days=6)
+            drop = (frame.index.date == transition) & frame.index.hour.isin([3, 9])
+            return frame.loc[~drop]
+        if damage == "off-grid" and kwargs["hru_code"] == "control_b":
+            frame.index = frame.index.where(
+                frame.index.hour != 3, frame.index + pd.Timedelta(seconds=30)
+            )
+        if damage in {"extra-station", "extra-station-seen"} and kwargs["hru_code"] == "control_a":
+            return frame.assign(**{STATIONS["control_b"]: frame[STATIONS["control_a"]]})
+        if kwargs["hru_code"] == "control_b":
+            if damage == "station":
+                return frame.rename(columns={STATIONS["control_b"]: "2"})
+            if damage == "join":
+                return frame.iloc[4:]
+        return frame
+
+    monkeypatch.setattr(recap, "ifs_forecast", damaged_download)
+    if damage in {"mapping", "mapping-type"}:
+        failure = ValueError if damage == "mapping" else TypeError
+        monkeypatch.setattr(qm, "map_staged_recap_weather", Mock(side_effect=failure))
+    if damage == "mapping-key":
+        real_mapping = qm.map_staged_recap_weather
+
+        def change_keys(*args, **kwargs):
+            return tuple(
+                frame.assign(code=frame["code"].str.lstrip("0"))
+                for frame in real_mapping(*args, **kwargs)
+            )
+
+        monkeypatch.setattr(qm, "map_staged_recap_weather", change_keys)
+    if damage == "mapping-parameter":
+        params = output.parent / "qmap_params"
+        params.mkdir()
+        for hru, code in STATIONS.items():
+            for variable in ("P", "T"):
+                threshold = "" if (hru, variable) == ("control_a", "P") else "0"
+                (params / f"HRU{hru}_{variable}_params.csv").write_text(
+                    f"code,a,b,wet_day\n{code},1,1,{threshold}\n"
+                )
+    if not saved_usable and damage != "extra-station-seen":
+        path = output / "control_b_T_control_member.csv"
+        path.write_text("\n".join(path.read_text().splitlines()[:-1]) + "\n")
+    original = {path: path.read_bytes() for path in output.iterdir()}
+
+    assert _run() == (0 if saved_usable else 1)
+
+    assert {path: path.read_bytes() for path in output.iterdir()} == original
+    assert ("Used saved Recap control weather" in caplog.text) == saved_usable
+    assert "authenticated URL must not be logged" not in caplog.text
+    assert len(meteo.batches) == (4 if saved_usable else 0)
+    if damage == "timeout":
+        assert len(recap.ifs_calls) == 1
+    elif damage == "extra-station-seen":
+        assert not recap.ifs_calls
+    else:
+        assert any(call[:2] == recap.ifs_cycle for call in recap.ifs_calls)
 
 
 def test_gateway_reuses_saved_weather_when_all_remote_cycles_are_missing(
@@ -314,8 +522,8 @@ def test_gateway_rejects_saved_files_changed_between_reads(saved_gateway, monkey
     changed = output / "control_a_P_control_member.csv"
     read = qm._read_saved_control
 
-    def replace_after_read(path, variable):
-        frame = read(path, variable)
+    def replace_after_read(path, variable, **kwargs):
+        frame = read(path, variable, **kwargs)
         if Path(path) == changed:
             replacement = changed.with_suffix(".replacement")
             replacement.write_bytes(changed.read_bytes())
