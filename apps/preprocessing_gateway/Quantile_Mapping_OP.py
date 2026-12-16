@@ -82,10 +82,12 @@ import requests
 # the full power of the tools is only available with access to the data gateway.
 # pip install git+https://github.com/hydrosolutions/sapphire-dg-client.git
 import sapphire_dg_client
+from recap_client import ApiDataUnavailableError, ApiRequestError
 from recap_gateway import (
     RecapForcingError,
     RecapGateway,
     RecapWeatherUnavailable,
+    operational_control_cycles,
     use_recap_gateway,
 )
 
@@ -871,12 +873,16 @@ def _control_file_identity(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _read_saved_control(path, variable):
+def _read_saved_control(path, variable, *, round_trip=False):
     frame = pd.DataFrame(_control_csv_rows(path, variable), columns=["date", "code", variable])
     if frame.empty or not frame["date"].str.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}").all():
         raise ValueError("Invalid saved control dates")
     frame["date"] = pd.to_datetime(frame["date"], format="%Y-%m-%d")
-    frame[variable] = pd.to_numeric(frame[variable].replace("", np.nan))
+    values = frame[variable].replace("", np.nan)
+    frame[variable] = pd.to_numeric(values)
+    if round_trip:
+        # The standalone path rewrites the saved prefix. Preserve each saved float on reread.
+        frame[variable] = values.map(float)
     if frame.duplicated(["date", "code"]).any() or np.isinf(frame[variable]).any():
         raise ValueError("Invalid saved control values")
     return frame
@@ -947,7 +953,9 @@ def _publish_control_member(
 # --------------------------------------------------------------------
 
 
-def map_staged_recap_weather(frame, parameter_path, parameter_hru, *, ensemble=False):
+def map_staged_recap_weather(
+    frame, parameter_path, parameter_hru, *, ensemble=False, require_finite_parameters=False
+):
     """Apply existing quantile mapping to staged Recap data without filling any gaps."""
     frame = frame.copy()
     frame["code"] = frame["code"].astype(str)
@@ -964,6 +972,15 @@ def map_staged_recap_weather(frame, parameter_path, parameter_hru, *, ensemble=F
             )
             for variable in ("P", "T")
         ]
+        if require_finite_parameters:
+            codes = frame["code"].unique()
+            for parameter, columns in zip(
+                parameters, (["a", "b", "wet_day"], ["a", "b"]), strict=True
+            ):
+                rows = parameter.loc[parameter["code"].isin(codes)].set_index("code")
+                values = rows.reindex(codes)[columns].to_numpy(dtype=float)
+                if not np.isfinite(values).all():
+                    raise ValueError("Missing or nonfinite Recap quantile mapping parameter")
         mapped = dg_utils.do_quantile_mapping(frame, *parameters, ensemble=ensemble)
     else:
         mapped = tuple(frame[[*key_columns, variable]].copy() for variable in ("P", "T"))
@@ -974,6 +991,90 @@ def map_staged_recap_weather(frame, parameter_path, parameter_hru, *, ensemble=F
         if not np.isfinite(result.loc[~missing, variable]).all():
             raise ValueError("Quantile mapping dropped a finite Recap weather value")
     return mapped
+
+
+def _prepare_standalone_controls(
+    recap, output_path, hrus, issue, required_last_day, expected_codes, parameter_path
+):
+    """Keep the mapped prefix and replace the unrefreshed tail from one IFS cycle."""
+    paths = {
+        (hru, variable): os.path.join(output_path, f"{hru}_{variable}_control_member.csv")
+        for hru in hrus
+        for variable in ("P", "T")
+    }
+    try:
+        before = {key: _control_file_identity(path) for key, path in paths.items()}
+        saved = {
+            (hru, variable): _read_saved_control(path, variable, round_trip=True)
+            for (hru, variable), path in paths.items()
+        }
+    except (OSError, ValueError, csv.Error) as exc:
+        logger.info("Standalone IFS needs readable saved control files (%s)", type(exc).__name__)
+        return None
+
+    rosters = {hru: set(saved[hru, "P"]["code"]) for hru in hrus}
+    if any(
+        roster != set(saved[hru, "T"]["code"]) or not roster.issuperset(expected_codes.get(hru, ()))
+        for hru, roster in rosters.items()
+    ):
+        logger.info("Standalone IFS needs matching saved control station rosters")
+        return None
+
+    for cycle in operational_control_cycles(issue):
+        # A noon run cannot replace the morning of its issue day.
+        join = cycle.date() + timedelta(days=1) if cycle.hour == 12 else cycle.date()
+        controls = {}
+        try:
+            for hru in hrus:
+                required_codes = rosters[hru]
+                raw = recap.standalone_control_weather(
+                    hru,
+                    cycle,
+                    join,
+                    required_last_day,
+                    required_codes,
+                    allow_final_day_fallback=required_last_day == issue + timedelta(days=10),
+                )
+                if set(raw["code"]) != required_codes:
+                    raise RecapForcingError(
+                        "Standalone IFS station roster differs from known stations"
+                    )
+                mapped = map_staged_recap_weather(
+                    raw, parameter_path, hru, require_finite_parameters=True
+                )
+                raw_keys = raw[["date", "code"]].reset_index(drop=True)
+                merged = []
+                for variable, tail in zip(("P", "T"), mapped, strict=True):
+                    if not raw_keys.equals(tail[["date", "code"]].reset_index(drop=True)):
+                        raise RecapForcingError(
+                            "Quantile mapping changed standalone IFS weather keys"
+                        )
+                    prior = saved[hru, variable]
+                    prefix = prior.loc[prior["date"] < pd.Timestamp(join)]
+                    merged.append(pd.concat([prefix, tail], ignore_index=True))
+                precipitation, temperature = merged
+                keys = pd.concat([frame[["date", "code"]] for frame in merged])
+                p_data, t_data = _prepare_mapped_control(
+                    keys, precipitation, temperature, issue, required_last_day
+                )
+                controls[hru] = (p_data[["date", "P", "code"]], t_data[["date", "T", "code"]], True)
+            if any(_control_file_identity(path) != before[key] for key, path in paths.items()):
+                logger.warning("Saved control files changed while preparing standalone IFS")
+                return None
+        except ApiRequestError as exc:
+            logger.info("Rejected standalone IFS cycle %s (HTTP %s)", cycle, exc.status_code)
+            if isinstance(exc, ApiDataUnavailableError) and exc.status_code in (400, 404):
+                continue
+            return None
+        except requests.RequestException as exc:
+            logger.warning("Standalone IFS cycle %s request failed (%s)", cycle, type(exc).__name__)
+            return None
+        except (RecapForcingError, OSError, ValueError, KeyError, TypeError) as exc:
+            logger.info("Rejected standalone IFS cycle %s (%s)", cycle, type(exc).__name__)
+            continue
+        logger.info("Selected standalone IFS cycle %s for issue %s", cycle, issue)
+        return controls
+    return None
 
 
 def main(forecast_date=None):
@@ -1134,18 +1235,30 @@ def _run_quantile_mapping(API_KEY, forecast_date):
                 ),
             )
         except RecapWeatherUnavailable as exc:
-            try:
-                saved_controls = _prepare_saved_controls(
-                    OUTPUT_PATH_CM,
-                    control_member_hrus,
-                    forecast_date,
-                    required_last_day,
-                    exc.expected_codes,
-                )
-            except RecapForcingError as saved_error:
-                logger.error("Recap control download failed: %s. %s", exc, saved_error)
-                sys.exit(1)
-            for hru, (precipitation, temperature, trimmed) in saved_controls.items():
+            controls = _prepare_standalone_controls(
+                RecapGateway(API_KEY, timeout_s=15),
+                OUTPUT_PATH_CM,
+                control_member_hrus,
+                forecast_date,
+                required_last_day,
+                exc.expected_codes,
+                Q_MAP_PARAM_PATH,
+            )
+            source = "standalone IFS and saved"
+            if controls is None:
+                source = "saved"
+                try:
+                    controls = _prepare_saved_controls(
+                        OUTPUT_PATH_CM,
+                        control_member_hrus,
+                        forecast_date,
+                        required_last_day,
+                        exc.expected_codes,
+                    )
+                except RecapForcingError as saved_error:
+                    logger.error("Recap control download failed: %s. %s", exc, saved_error)
+                    sys.exit(1)
+            for hru, (precipitation, temperature, write_csvs) in controls.items():
                 _publish_control_member(
                     OUTPUT_PATH_CM,
                     hru,
@@ -1153,10 +1266,11 @@ def _run_quantile_mapping(API_KEY, forecast_date):
                     temperature,
                     forecast_date,
                     recap,
-                    write_csvs=trimmed,
+                    write_csvs=write_csvs,
                 )
             logger.warning(
-                "Used saved Recap control weather for issue %s, verified through %s",
+                "Used %s Recap control weather for issue %s, verified through %s",
+                source,
                 forecast_date,
                 required_last_day,
             )
