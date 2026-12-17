@@ -1012,6 +1012,50 @@ These files are large. Go to the end, where the error is:
 tail -40 $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1)
 ```
 
+**The log ends with a `FORECAST SUMMARY` and one model says `FAILED`**
+
+This is a long-term run in which most models worked and one did not, for example:
+
+```text
+LR_Base: SUCCESS
+...
+MC_ALD: FAILED
+```
+
+The `0` from the 12-hour check above does **not** prove this model has recovered. Long-term
+forecasts run only on their issue days, so there may simply have been no run since. Ask the
+database instead — compare the newest forecast of the failed model with a model that worked:
+
+```bash
+read -rp "Model that FAILED (e.g. MC_ALD): " MODEL
+for m in LR_Base "$MODEL"; do
+  printf '%-10s ' "$m"
+  curl -s "http://localhost:8003/long-forecast/?model=$m&start_date=$(date -d '-60 days' +%F)&limit=10000" \
+    | python3 -c "import sys,json; r=json.load(sys.stdin); print(max((x['date'] for x in r), default='none in the last 60 days'))"
+done
+```
+
+| Result | Meaning |
+|---|---|
+| Both show the **same date** | The model has recovered. The failure log is history. |
+| The failed model's date is **older** | It is still failing. Escalate (5.3). |
+| `none in the last 60 days` for the failed model | It has not produced anything for two months. Escalate (5.3). |
+
+A model failure is not something you can fix on the server — it is caused by the model's
+input data, not by containers, disk or network. To see the reason, search the log for the
+model's own warning:
+
+```bash
+grep -n "$MODEL" $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1) | grep -E 'WARNING|ERROR' | head -5
+```
+
+`skipped operational prediction: required features have no values` means the model refused to
+forecast because its input statistics are missing for that period. The other models' forecasts
+are saved normally; only this model's forecast is missing for that date.
+
+> These logs contain station codes and discharge values. Send them to the Provider only — do
+> not post them in chats, tickets or e-mails to others.
+
 **`[WARN] docker_logs directory not found`**
 
 Either the deployment has never written one, or the data directory was detected wrongly.
@@ -1162,14 +1206,26 @@ A public web address means it connects straight over the internet and no tunnel 
 
 ### Disk
 
-**`[WARN] / is 84% full`** — act now, do not wait for 90%.
+**`[WARN]` from 80%, `[FAIL]` from 90%** — act at the first `[WARN]`. At 100% the databases
+cannot write and forecasts stop.
+
+`/`, `/var/lib/docker` and the data directory usually report the **same** percentage: they
+are on one disk. That is one problem, not three.
 
 See where it went:
 
 ```bash
+df -h /
 docker system df
+sudo du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -10
+sudo journalctl --disk-usage
 sudo du -sh /var/lib/docker/containers /var/backups/sapphire "$DATA_DIR"/intermediate_data
 ```
+
+> Do not type `sudo du -sh /var/lib/docker/*`. The `*` is expanded by your own account before
+> `sudo` runs, your account cannot read that folder, and the command prints nothing.
+
+On this server the space usually goes to Docker images.
 
 Safe to reclaim, in this order:
 
@@ -1177,11 +1233,39 @@ Safe to reclaim, in this order:
 docker builder prune -f
 docker image prune -f
 sudo find /var/lib/docker/containers -name "*-json.log" -size +50M -exec truncate -s 0 {} \;
+df -h /
 ```
 
 > **Do not run `docker image prune -a`.** It deletes every image not attached to a running
 > container — including all the pipeline images that only run during cron jobs. They would
-> have to be downloaded again.
+> have to be downloaded again. Never add `--volumes` to any prune: the volumes are the
+> databases.
+
+**Still over 80%? Look for old rollback copies of images:**
+
+```bash
+docker images --format "table {{.Repository}}:{{.Tag}}\t{{.CreatedSince}}\t{{.Size}}" | sort
+```
+
+An update can leave the previous version of each image under a second tag, such as
+`mabesa/sapphire-ml:pre-20261215-rollout` next to `mabesa/sapphire-ml:latest`. These copies are
+the quick way back if a new release turns out broken, and one full set takes several GB.
+Remove them only once the new release has run cleanly through at least one full pentad
+cycle — and if you did not make the update yourself, ask the Provider first.
+
+```bash
+docker images --format '{{.Repository}}:{{.Tag}}' | grep ':pre-.*-rollout$'                     # check the list
+docker images --format '{{.Repository}}:{{.Tag}}' | grep ':pre-.*-rollout$' | xargs -r docker rmi
+df -h /
+```
+
+Do not remove anything tagged `latest`, `postgres:15`, or an image a running container uses
+(`docker ps --format '{{.Image}}'`).
+
+The system journal is capped at 2 GB (`SystemMaxUse=2G` in `/etc/systemd/journald.conf`) and
+trims its own oldest entries. Do not delete journal logs by hand — they are the system's
+history, and once deleted they cannot be recovered. If `journalctl --disk-usage` reports much
+more than 2 GB, the cap is missing: escalate (5.3).
 
 If container logs keep growing, log rotation is not configured:
 
@@ -1253,7 +1337,7 @@ entry says exactly when it applies and how you know it worked.
 | `cron daemon NOT running` | `sudo systemctl start cron && sudo systemctl enable cron` | `systemctl is-active cron` → `active` |
 | The iEasyHydro unit is not running | Restart it: see Chapter 4, "iEasyHydro HF connection". **One attempt** | `curl -s http://localhost:5555/api/v1/` answers anything |
 | `env permissions are 644` | `chmod 600 "$ENV_FILE"` | Re-run the health check |
-| Disk over 80% | `docker builder prune -f` then `docker image prune -f` | `df -h /` below 80% |
+| Disk over 80% | `docker builder prune -f` then `docker image prune -f`. Still over 80%: old rollback copies of images — see Chapter 4, "Disk" | `df -h /` below 80% |
 | A monitoring unit is installed but inactive | Restart it: see Chapter 4, "Monitoring" | `systemctl is-active` → `active` |
 | `pentad forecasts: newest is …` and the failure log shows `Skipping LR pentad write` | Ask the forecasters to enter the missing days in iEasyHydro HF, then run the two commands in Chapter 4, "Data freshness" (fetch, then re-run) | Health check shows pentad forecasts `OK` |
 

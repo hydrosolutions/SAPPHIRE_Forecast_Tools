@@ -1031,6 +1031,50 @@ find "$DATA_DIR"/intermediate_data/docker_logs -name 'failure_log_*' -mmin -720 
 tail -40 $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1)
 ```
 
+**Лог заканчивается блоком `FORECAST SUMMARY`, и одна модель показывает `FAILED`**
+
+Это долгосрочный запуск, в котором большинство моделей отработали, а одна — нет, например:
+
+```text
+LR_Base: SUCCESS
+...
+MC_ALD: FAILED
+```
+
+`0` из 12-часовой проверки выше **не доказывает**, что модель восстановилась. Долгосрочные
+прогнозы запускаются только в свои дни выпуска, поэтому запуска с тех пор могло просто не быть.
+Спросите базу данных — сравните самый свежий прогноз упавшей модели с моделью, которая
+отработала:
+
+```bash
+read -rp "Model that FAILED (e.g. MC_ALD): " MODEL
+for m in LR_Base "$MODEL"; do
+  printf '%-10s ' "$m"
+  curl -s "http://localhost:8003/long-forecast/?model=$m&start_date=$(date -d '-60 days' +%F)&limit=10000" \
+    | python3 -c "import sys,json; r=json.load(sys.stdin); print(max((x['date'] for x in r), default='none in the last 60 days'))"
+done
+```
+
+| Результат | Значение |
+|---|---|
+| У обеих **одинаковая дата** | Модель восстановилась. Лог сбоя — это история. |
+| Дата упавшей модели **старше** | Она всё ещё не работает. Эскалируйте (5.3). |
+| `none in the last 60 days` у упавшей модели | Она ничего не выдавала два месяца. Эскалируйте (5.3). |
+
+Сбой модели нельзя исправить на сервере — его причина во входных данных модели, а не в
+контейнерах, диске или сети. Чтобы увидеть причину, найдите в логе предупреждение самой модели:
+
+```bash
+grep -n "$MODEL" $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1) | grep -E 'WARNING|ERROR' | head -5
+```
+
+`skipped operational prediction: required features have no values` означает, что модель
+отказалась строить прогноз, потому что для этого периода нет её входной статистики. Прогнозы
+остальных моделей сохраняются как обычно; отсутствует только прогноз этой модели на эту дату.
+
+> Эти логи содержат коды станций и значения расходов. Отправляйте их только Поставщику — не
+> публикуйте их в чатах, заявках или письмах другим людям.
+
 **`[WARN] docker_logs directory not found`**
 
 Либо развёртывание его никогда не создавало, либо каталог данных определён неверно. Проверьте
@@ -1184,14 +1228,27 @@ grep -n "IEASYHYDROHF_HOST" "$ENV_FILE"
 
 ### Disk (диск)
 
-**`[WARN] / is 84% full`** — действуйте сейчас, не дожидайтесь 90%.
+**`[WARN]` с 80%, `[FAIL]` с 90%** — действуйте при первом же `[WARN]`. При 100% базы данных
+не могут записывать, и прогнозы останавливаются.
+
+`/`, `/var/lib/docker` и каталог данных обычно показывают **одинаковый** процент: они на одном
+диске. Это одна проблема, а не три.
 
 Посмотрите, куда ушло место:
 
 ```bash
+df -h /
 docker system df
+sudo du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -10
+sudo journalctl --disk-usage
 sudo du -sh /var/lib/docker/containers /var/backups/sapphire "$DATA_DIR"/intermediate_data
 ```
+
+> Не вводите `sudo du -sh /var/lib/docker/*`. Символ `*` раскрывается вашей собственной
+> учётной записью ещё до запуска `sudo`, а она не может читать эту папку, — и команда ничего
+> не выводит.
+
+На этом сервере место обычно занимают образы Docker.
 
 Безопасно освобождается, в таком порядке:
 
@@ -1199,11 +1256,39 @@ sudo du -sh /var/lib/docker/containers /var/backups/sapphire "$DATA_DIR"/interme
 docker builder prune -f
 docker image prune -f
 sudo find /var/lib/docker/containers -name "*-json.log" -size +50M -exec truncate -s 0 {} \;
+df -h /
 ```
 
 > **Не запускайте `docker image prune -a`.** Он удаляет все образы, не привязанные к
 > работающему контейнеру, — включая все образы конвейера, которые запускаются только по cron.
-> Их пришлось бы скачивать заново.
+> Их пришлось бы скачивать заново. Никогда не добавляйте `--volumes` к любой команде prune:
+> тома — это базы данных.
+
+**Всё ещё больше 80%? Поищите старые резервные копии образов для отката:**
+
+```bash
+docker images --format "table {{.Repository}}:{{.Tag}}\t{{.CreatedSince}}\t{{.Size}}" | sort
+```
+
+Обновление может оставить предыдущую версию каждого образа под вторым тегом, например
+`mabesa/sapphire-ml:pre-20261215-rollout` рядом с `mabesa/sapphire-ml:latest`. Эти копии —
+быстрый путь назад, если новый выпуск окажется неисправным, и полный набор занимает несколько
+ГБ. Удаляйте их только после того, как новый выпуск без сбоев отработал хотя бы один полный
+пентадный цикл, — а если обновление делали не вы, сначала спросите Поставщика.
+
+```bash
+docker images --format '{{.Repository}}:{{.Tag}}' | grep ':pre-.*-rollout$'                     # проверьте список
+docker images --format '{{.Repository}}:{{.Tag}}' | grep ':pre-.*-rollout$' | xargs -r docker rmi
+df -h /
+```
+
+Не удаляйте ничего с тегом `latest`, `postgres:15` и образы, которые использует работающий
+контейнер (`docker ps --format '{{.Image}}'`).
+
+Размер системного журнала ограничен 2 ГБ (`SystemMaxUse=2G` в `/etc/systemd/journald.conf`), и
+он сам удаляет свои самые старые записи. Не удаляйте логи журнала вручную — это история
+системы, и после удаления её не восстановить. Если `journalctl --disk-usage` показывает
+намного больше 2 ГБ, ограничение не задано: эскалируйте (5.3).
 
 Если логи контейнеров продолжают расти, ротация логов не настроена:
 
@@ -1278,7 +1363,7 @@ bash "$REPO"/bin/handover_healthcheck.sh
 | `cron daemon NOT running` | `sudo systemctl start cron && sudo systemctl enable cron` | `systemctl is-active cron` → `active` |
 | Юнит iEasyHydro не работает | Перезапустить: см. главу 4, «iEasyHydro HF connection». **Одна попытка** | `curl -s http://localhost:5555/api/v1/` хоть что-то отвечает |
 | `env permissions are 644` | `chmod 600 "$ENV_FILE"` | Повторить проверку состояния |
-| Диск заполнен более чем на 80% | `docker builder prune -f`, затем `docker image prune -f` | `df -h /` ниже 80% |
+| Диск заполнен более чем на 80% | `docker builder prune -f`, затем `docker image prune -f`. Всё ещё больше 80%: старые копии образов для отката — см. главу 4, «Disk» | `df -h /` ниже 80% |
 | Юнит мониторинга установлен, но неактивен | Перезапустить: см. главу 4, «Monitoring» | `systemctl is-active` → `active` |
 | `pentad forecasts: newest is …`, а в логе сбоя есть `Skipping LR pentad write` | Попросить синоптиков внести недостающие дни в iEasyHydro HF, затем выполнить две команды из главы 4, «Data freshness» (загрузка, затем перезапуск) | Проверка показывает пентадные прогнозы `OK` |
 
