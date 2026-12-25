@@ -184,7 +184,7 @@ If anything fails: `cp "$E.pre-handover" "$E"` and restart. That is why the copy
 
 > Reconnected since **Set these first**? Re-run that block before anything below.
 
-Two procedures, and they carry very different risk.
+Three procedures, and they carry very different risk.
 
 **User management (3.2) is routine** — create an account, reset a password, deactivate someone
 who has left. Do it whenever you need to. Only *deleting* an account is irreversible, and 5.2
@@ -194,6 +194,9 @@ lists that as escalate-first.
 back, and 5.2 says to escalate rather than attempt it alone. It is written out in full here
 so you can follow it *with* the Provider on the call, and so the quarterly practice run at the
 end of 3.1 is something you can do safely by yourself.
+
+**Updating the server (3.3) is planned work.** Do it only when the Provider announces a release,
+on an agreed day. One script walks you through it and backs up everything first.
 
 ### 3.1 Restore a database
 
@@ -214,7 +217,7 @@ before putting the backup back.
 |---|---|
 | Data looks wrong or was deleted by mistake | Yes |
 | A database will not start, or is corrupt | Yes |
-| An update went wrong | Try the update rollback first (`doc/prod/update_deployment_checklist.md` §5) |
+| An update went wrong | Not on your own — see 3.3, "If the update went wrong" |
 | Forecasts are stale | **No** — check the iEasyHydro connection instead |
 
 #### Which database?
@@ -671,6 +674,205 @@ must never be published through the public web proxy.
 **The API key is a master key.** It allows listing, changing and deleting any account. Keep it
 in the settings file at permissions `600`, never in a chat message or a shared document, and
 never type it as a visible command argument — use the `read -rs` prompt above.
+
+---
+
+### 3.3 Update the server
+
+> **Update only when the Provider announces a new release.** Agree the day with the Provider
+> and tell the forecasters: the dashboard is restarted once, and the whole update takes about
+> **2½ hours**.
+
+One script does the update: `bin/update_sapphire_server.sh`. Before every step it explains what
+it will do, prints the commands, and asks `[y]es / [n]o, skip / [q]uit`. It never deletes
+database volumes or the crontab. Everything it prints is also saved to
+`~/backups/sapphire_<date>_<time>/update.log` — no need to add `tee`.
+
+This section follows the update of **18 December 2026** (commit `897fb6a2` → `ca25296e`),
+which went through cleanly. The messages quoted below are what that run printed.
+
+#### Before you start
+
+**0. Work as the `sapphire` user.** The repository, the schedule (Chapter 4, "Cron schedule")
+and the `~/backups` folder belong to that account, and step 10 only checks the crontab of whoever
+runs the script — from any other account it checks nothing. Simplest: log in as `sapphire`
+directly. If you log in with your own account, install `tmux` first (point 3, with your own
+`sudo`), then switch:
+
+```bash
+sudo -iu sapphire
+```
+
+Step 1 runs `sudo` as `sapphire`, so you need that account's password.
+
+**1. Pick the time.** The update takes about 2½ hours and should not overlap a scheduled job.
+Look at the schedule:
+
+```bash
+date
+crontab -l | grep -vE '^#|^$'
+```
+
+The first two numbers on each line are minute and hour, in the server's own clock — `date`
+shows it (on 18 December it was Bishkek time, `+06`). Pick a 2½-hour gap with no job, and avoid
+the long-term issue days (usually the 10th and 25th — the crontab shows them), when extra
+jobs run.
+
+The script's own time warning assumes the server clock is UTC, so on this server it may warn at
+the wrong hours or stay silent at the right ones. Go by the crontab, not by the warning.
+
+**2. Check the disk** — a build needs space:
+
+```bash
+df -h /
+```
+
+Below 80% is fine. Above it, see Chapter 4, "Disk" first.
+
+**3. Open a `tmux` session.** If your SSH connection drops without one, the update dies halfway
+— possibly in the middle of a build. `tmux` was not installed on 18 December; install it once:
+
+```bash
+sudo apt update && sudo apt install -y tmux
+```
+
+Then, every time:
+
+```bash
+tmux new -s update
+```
+
+| To… | Press / type |
+|---|---|
+| Leave it running and disconnect | `Ctrl-b`, then `d` |
+| Come back after reconnecting | `sudo -iu sapphire` first (if you logged in as yourself), then `tmux attach -t update` |
+| Scroll back through the output | `Ctrl-b`, then `[`, arrows or PgUp; `q` to stop |
+
+**4. Set the variables** from **Set these first** inside the `tmux` session (after `sudo -iu sapphire`
+they are gone).
+
+**5. Copy the script out of the repository** — step 2 pulls new code, which can replace the
+script while it runs:
+
+```bash
+cp "$REPO"/bin/update_sapphire_server.sh ~/
+```
+
+#### Start the update
+
+```bash
+cd "$REPO"
+bash ~/update_sapphire_server.sh "$ENV_FILE"
+```
+
+Answer the questions as in the table. You will be asked for the `sudo` password of `sapphire` once,
+during the database backup.
+
+| Step | What it does | Answer | Normal output — not a fault |
+|---|---|---|---|
+| 0 Pre-flight | Checks time, git branch, image tags, docker, sudo | — | `WARNING: sudo needs a password` |
+| 1 Backup | Saves the settings file, crontab, current commit; dumps the 4 databases to `/var/backups/sapphire/pre_update_<date>_<time>` | `y` — **never skip** | — |
+| 2 New code | `git pull` | `y`. If asked `Discard these local changes with git restore?` → `n`, and escalate afterwards: someone changed files on the server | — |
+| 3 Settings | Shows settings added since the last version | `y`; open `nano` only if new settings were listed | `No new settings in the template.` |
+| 4 Old images | Deletes the old `mabesa/sapphire-*` images | `y` | `Error response from daemon: conflict … sapphire-dashboard:latest … is using` |
+| 5 Build and restart | Builds the services and restarts them (a few minutes) | `y` | `Found orphan containers`; the Luigi container is not restarted |
+| 6 Database schema | Applies database changes | `y` | Same revision before and after = nothing to apply |
+| 7 Test jobs | Runs each main job once, one question each (≈ 25 min each) | `y` to all five | See "Step 7" below |
+| 8 Long-term recalculation | Recalculates long-term skill since 2000 (many hours) | **`n`** unless the Provider's release note asks for it | — |
+| 9 Dashboard | Container list, dashboard log, HTTP check | `y`; "Recreate it?" → `n` if status is `200` | `(unhealthy)` on `sapphire-dashboard` |
+| 10 Cron | Checks the crontab is still there | `y` | `OK: 15 schedule line(s) in the crontab.` |
+
+If a step fails, the script asks `Continue to the next step anyway?`. For step 7 answer `y` and
+check it afterwards (below). For steps 1–6 answer `n` — the script stops and prints where the
+backups are — and escalate (5.3).
+
+#### Step 7 — the test jobs
+
+Five jobs, in this order. On 18 December the first four took 20–30 minutes each.
+
+| Job | What it is |
+|---|---|
+| `run_preprocessing_gateway` | Weather data from the data gateway |
+| `run_pentadal_forecasts` | Pentad forecasts |
+| `run_decadal_forecasts` | Decade forecasts |
+| `run_long_term_forecasts` | Long-term forecasts — runs only the modes due today, so it may finish quickly |
+| `run_daily_maintenance` | Daily maintenance, then forecast recovery, then the dashboard update |
+
+A job is fine when its Luigi summary ends with
+`This progress looks :) because there were no failed tasks or missing dependencies`.
+
+**`run_daily_maintenance` may report `FAILED`.** On 18 December it printed two:
+
+- **`Daily maintenance (Luigi): FAILED (exit 6)`** together with
+  `… is currently run by another worker`. Not a fault: a task was still busy from another run,
+  so this test skipped it. Confirm nothing is stuck:
+
+  ```bash
+  curl -s 'http://localhost:8082/api/task_list?data=%7B%22status%22%3A%22RUNNING%22%7D' | python3 -c "import sys,json; print('RUNNING tasks:', len(json.load(sys.stdin)['response']))"
+  ```
+
+  `RUNNING tasks: 0` — all done; the night's scheduled run will do the rest. Anything else an
+  hour later — escalate (5.3).
+
+- **`Latest forecast recovery: FAILED (exit 1)`**, with lines such as
+  `insufficient source history`, `not available for model … per config` or
+  `Selected model produced no usable forecast`. These come from gaps in individual stations'
+  data, not from the update. The line `{"recovered": 0, "protected": …}` shows no existing
+  forecast was overwritten. Mention it to the Provider in your report; do not roll back for it.
+
+#### After the update
+
+The script ends with a `SUMMARY`: old → new commit, where the backups and log are, and a
+rollback hint. Copy the summary into your notes.
+
+**Right away** — run the health check and compare with the last result:
+
+```bash
+bash "$REPO"/bin/handover_healthcheck.sh
+```
+
+Open the dashboard in a browser and check that today's forecasts are shown.
+
+**Next morning** — check that the night's scheduled daily maintenance ran cleanly:
+
+```bash
+ls -lt /home/sapphire/logs/sapphire_daily_maintenance_* | head -1
+grep "Daily maintenance (Luigi)" "$(ls -t /home/sapphire/logs/sapphire_daily_maintenance_* | head -1)"
+```
+
+| You see | Meaning |
+|---|---|
+| The date of the last scheduled run, and `Daily maintenance (Luigi): SUCCESS.` | Good |
+| An older date | The scheduled run did not happen — escalate (5.3) |
+| `Daily maintenance (Luigi): FAILED`, or nothing printed | Escalate (5.3) with the support bundle |
+
+`Latest forecast recovery: FAILED` in the same log is the known station-data issue above, not a
+new fault.
+
+**Remove the copy** of the script: `rm ~/update_sapphire_server.sh`.
+
+#### If the update went wrong
+
+There are **no rollback copies of the images**: step 4 deletes the old ones. A release that
+breaks something is fixed **forward** — the Provider publishes a corrected version and you run
+the update again. So:
+
+1. Stop and escalate (5.3). Send the `update.log` from the `SUMMARY` to the Provider only —
+   it contains station codes.
+2. Do not restore a database on your own. The pre-update dumps are kept in
+   `/var/backups/sapphire/pre_update_<date>_<time>` for the Provider to use if data was
+   damaged (3.1).
+3. Do not run the rollback hint from the `SUMMARY` alone. It brings back the old code for the
+   services, but not the old pipeline images, and step 6 may already have changed the database
+   structure in a way the old code does not understand. Run it only if the Provider asks.
+
+#### Update history
+
+| Date | Commit | Done by | Result |
+|---|---|---|---|
+| 2026-12-18 | `897fb6a2` → `ca25296e` | Provider | OK. Step 8 skipped. Step 7 daily maintenance: Luigi `exit 6` (task busy) and recovery data gaps — both expected, see above |
+
+Add a row after each update.
 
 ---
 
@@ -1241,17 +1443,17 @@ df -h /
 > have to be downloaded again. Never add `--volumes` to any prune: the volumes are the
 > databases.
 
-**Still over 80%? Look for old rollback copies of images:**
+**Still over 80%? Look for leftover old image copies:**
 
 ```bash
 docker images --format "table {{.Repository}}:{{.Tag}}\t{{.CreatedSince}}\t{{.Size}}" | sort
 ```
 
-An update can leave the previous version of each image under a second tag, such as
-`mabesa/sapphire-ml:pre-20261215-rollout` next to `mabesa/sapphire-ml:latest`. These copies are
-the quick way back if a new release turns out broken, and one full set takes several GB.
-Remove them only once the new release has run cleanly through at least one full pentad
-cycle — and if you did not make the update yourself, ask the Provider first.
+Updates made by hand before the update script left the previous version of each image under a
+second tag, such as `mabesa/sapphire-ml:pre-20261215-rollout` next to
+`mabesa/sapphire-ml:latest`. One full set takes several GB. The update script (3.3) deletes all
+old images in step 4 and keeps no rollback copies, so any you still find are leftovers and can
+be removed.
 
 ```bash
 docker images --format '{{.Repository}}:{{.Tag}}' | grep ':pre-.*-rollout$'                     # check the list
@@ -1337,7 +1539,7 @@ entry says exactly when it applies and how you know it worked.
 | `cron daemon NOT running` | `sudo systemctl start cron && sudo systemctl enable cron` | `systemctl is-active cron` → `active` |
 | The iEasyHydro unit is not running | Restart it: see Chapter 4, "iEasyHydro HF connection". **One attempt** | `curl -s http://localhost:5555/api/v1/` answers anything |
 | `env permissions are 644` | `chmod 600 "$ENV_FILE"` | Re-run the health check |
-| Disk over 80% | `docker builder prune -f` then `docker image prune -f`. Still over 80%: old rollback copies of images — see Chapter 4, "Disk" | `df -h /` below 80% |
+| Disk over 80% | `docker builder prune -f` then `docker image prune -f`. Still over 80%: leftover old image copies — see Chapter 4, "Disk" | `df -h /` below 80% |
 | A monitoring unit is installed but inactive | Restart it: see Chapter 4, "Monitoring" | `systemctl is-active` → `active` |
 | `pentad forecasts: newest is …` and the failure log shows `Skipping LR pentad write` | Ask the forecasters to enter the missing days in iEasyHydro HF, then run the two commands in Chapter 4, "Data freshness" (fetch, then re-run) | Health check shows pentad forecasts `OK` |
 
@@ -1346,6 +1548,7 @@ entry says exactly when it applies and how you know it worked.
 - Restoring a database (Chapter 3.1)
 - Changing any password or secret (Chapter 2)
 - Deleting a user account (Chapter 3.2)
+- Updating the server without a release from the Provider (Chapter 3.3)
 - Restarting Docker itself
 - `docker image prune -a` — it looks like the safe one but removes images the pipeline needs
 - Emptying container log files
