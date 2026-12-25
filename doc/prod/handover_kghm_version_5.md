@@ -1239,6 +1239,18 @@ These files are large. Go to the end, where the error is:
 tail -40 $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1)
 ```
 
+**The log ends with `CRITICAL: API write failed for write_linreg_pentad_forecast_data`** (or
+`…_decad_…`)
+
+Linear regression had no river data for the issue date, so it wrote nothing — the database is
+fine. The same run also raises `pentad forecasts: newest is …`. Follow Chapter 4, "Data
+freshness", under that warning.
+
+> **This warning outlasts the fix.** It counts every failure log from the last 3 days, and a
+> successful re-run does not remove the old one. Do not delete it — it is the record of what
+> happened. The re-run worked if the pentad (or decad) warning has gone and no newer failure
+> log has appeared; this warning then clears by itself 3 days after the failed run.
+
 **The log ends with a `FORECAST SUMMARY` and one model says `FAILED`**
 
 This is a long-term run in which most models worked and one did not, for example:
