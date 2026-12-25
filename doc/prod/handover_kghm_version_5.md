@@ -1082,9 +1082,22 @@ river data to work from, so it wrote nothing. Confirm by looking a few lines abo
 grep -E "Skipping LR pentad write|site.predictor: nan" $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1) | tail -3
 ```
 
-`Skipping LR pentad write: no data for forecast year … Daily discharge data may be missing`
-means the observations for the last day or two are not in iEasyHydro HF. This happens most
-often after a weekend or holiday. To see which days are missing:
+It says `Skipping LR pentad write: no eligible rows for forecast_date=<issue date>` (older
+versions: `no data for forecast year …`). Either way, the river data linear regression needs was
+not there when the run started.
+
+A pentad forecast uses the discharge of **the issue date and the two days before** — for the
+25th: the 23rd, 24th and 25th. See which days the run actually had:
+
+```bash
+grep -m1 "Date range:" $(ls -t "$DATA_DIR"/intermediate_data/docker_logs/failure_log_* | head -1)
+```
+
+If the range ends the day **before** the issue date (e.g. `… to 2026-12-24` for an issue date
+of the 25th), the issue day's morning readings were not in the database yet. This happened at
+the 11:07 run on both 20 and 25 December 2026.
+
+Now see what the database has:
 
 ```bash
 docker exec sapphire-preprocessing-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
@@ -1093,8 +1106,12 @@ WHERE horizon_type::text ILIKE '\''day'\'' AND date >= CURRENT_DATE - 7
 GROUP BY 1 ORDER BY 1;"'
 ```
 
-A pentad forecast needs the three days before the issue date. If any of those rows is
-missing, or shows far fewer stations than the others, the data has not been entered.
+| Issue date and the two days before | Meaning | Do |
+|---|---|---|
+| All present, station counts similar to other days | The data arrived after the run | Re-run now: `cd "$REPO" && bash bin/run_pentadal_forecasts.sh "$ENV_FILE"` |
+| A day missing, or far fewer stations | The data has not been entered | See the steps below |
+
+When data is missing:
 
 - **Do not re-run the pentad straight away.** It fails the same way until the data exists, and
   the re-run fetches only yesterday's data, never the day before.
@@ -1108,8 +1125,16 @@ missing, or shows far fewer stations than the others, the data has not been ente
   ```
 
   This is the one time to run `daily_preprunoff_maintenance.sh` by hand. Never add it to cron.
+
+Either way:
+
 - **If no one re-runs it, this forecast is lost.** The evening maintenance loads the late data,
   but no new pentad run follows until the next issue day.
+- **Decade forecasts fail the same way** — the messages say `decad` instead of `pentad`; re-run
+  with `bin/run_decadal_forecasts.sh`.
+- **If it happens on issue day after issue day**, the morning readings regularly arrive after the
+  scheduled run. Tell the Provider (5.3) — moving the run time is the Provider's decision. Do not
+  change cron yourself.
 
 **The health check can't catch this early.** It warns about stale discharge only after 7 days,
 so a two-day gap still shows `discharge data current`. The pentad warning is the first sign.
@@ -1541,7 +1566,7 @@ entry says exactly when it applies and how you know it worked.
 | `env permissions are 644` | `chmod 600 "$ENV_FILE"` | Re-run the health check |
 | Disk over 80% | `docker builder prune -f` then `docker image prune -f`. Still over 80%: leftover old image copies — see Chapter 4, "Disk" | `df -h /` below 80% |
 | A monitoring unit is installed but inactive | Restart it: see Chapter 4, "Monitoring" | `systemctl is-active` → `active` |
-| `pentad forecasts: newest is …` and the failure log shows `Skipping LR pentad write` | Ask the forecasters to enter the missing days in iEasyHydro HF, then run the two commands in Chapter 4, "Data freshness" (fetch, then re-run) | Health check shows pentad forecasts `OK` |
+| `pentad forecasts: newest is …` and the failure log shows `Skipping LR pentad write` | Follow Chapter 4, "Data freshness": re-run if the data is now in the database; otherwise ask the forecasters to enter the missing days first, then fetch and re-run | Health check shows pentad forecasts `OK` |
 
 **Stop and escalate instead — do not attempt these alone:**
 
